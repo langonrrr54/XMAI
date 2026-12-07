@@ -246,6 +246,7 @@ export interface AppSettings {
   writing: {
     autoReview: boolean
     consistencyCheck: boolean
+    /** 上下文预算（tokens）；0 表示自动，由软件按书的篇幅决定 */
     contextBudget: number
   }
   ui: { theme: ThemeMode; accent: AccentColor }

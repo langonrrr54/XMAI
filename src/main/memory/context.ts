@@ -36,6 +36,31 @@ function cut(text: string, maxTokens: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}…`
 }
 
+/**
+ * 各层记忆的 token 上限。
+ * 书越写越大，需要记住的东西越多。上限如果写死，预算再大也只会用到一小部分，
+ * 长篇写到几百章时人物档案和久远情节会被大量截掉。
+ * 这里以 32000 预算时的取值为基准，预算更大时按比例放大，更小时仍按比例缩小。
+ */
+const BASE_USABLE = Math.floor(32000 * 0.85)
+function cap(usable: number, baseTokens: number): number {
+  return Math.max(Math.floor(baseTokens * (usable / BASE_USABLE)), Math.floor(usable * 0.02))
+}
+
+/**
+ * 上下文预算。0 或留空表示"自动"，由软件按书的篇幅决定，用户不需要理解这个概念：
+ * 书越长，需要记住的东西越多，预算随之加大。用户手动填过数字的，照用户的设置执行。
+ */
+export function resolveContextBudget(configured: number | undefined, book: Book): number {
+  if (configured && configured > 0) return Math.max(6000, configured)
+  const target = book.targetChapters || 500
+  const words = book.wordsPerChapter || 2000
+  // 每章两千字左右为基准；单章更长的书，每层记忆也更长，预算按比例增加
+  const perChapter = Math.max(0.5, Math.min(2, words / 2000))
+  const byLength = target <= 30 ? 32000 : target <= 300 ? 48000 : target <= 1200 ? 64000 : 96000
+  return Math.round((byLength * perChapter) / 1000) * 1000
+}
+
 export async function buildChapterContext(input: {
   book: Book
   chapterNo: number
@@ -45,14 +70,16 @@ export async function buildChapterContext(input: {
 }): Promise<ContextPack> {
   const { book, chapterNo, chapterTitle, outline, beats } = input
   const settings = loadSettings()
-  const budget = Math.max(6000, settings.writing.contextBudget)
+  const budget = resolveContextBudget(settings.writing.contextBudget, book)
   const usable = Math.floor(budget * 0.85)
 
   const bible = bibleRepo.list(book.id)
   const volumes = volumeSummaryRepo.list(book.id)
   const openFs = foreshadowRepo.open(book.id)
+  // 预算越大，带上越多的近期章节。基准是 32000 预算时取 12 章
+  const recentWindow = Math.max(6, Math.round((12 * usable) / BASE_USABLE))
   const recent = chapterRepo
-    .ranges(book.id, Math.max(1, chapterNo - 12), chapterNo - 1)
+    .ranges(book.id, Math.max(1, chapterNo - recentWindow), chapterNo - 1)
     .filter((c) => c.summary.trim() || c.content.trim())
   const prev = chapterRepo.getByNo(book.id, chapterNo - 1)
 
@@ -88,14 +115,13 @@ export async function buildChapterContext(input: {
     prev?.content ? prev.content.slice(-200) : '',
     fallbackQuery
   ].filter(Boolean)
+  // 长程检索的条数随预算增加：预算大时多召回一些久远的情节
   const hits = await retrieve(book, queryParts.join('\n'), {
-    topK: 8,
+    topK: Math.max(8, Math.round((8 * usable) / BASE_USABLE)),
     currentChapterNo: chapterNo
   })
-  // 已经被"最近章节"覆盖的检索结果不重复注入
+  // 检索结果里属于"最近章节"的，后面由最近章节脉络覆盖，不重复注入
   const recentIds = new Set(recent.map((c) => c.id))
-  const longRangeHits = hits.filter((h) => h.refType !== 'chapter' || !recentIds.has(h.refId))
-
   // ---------- 组装 ----------
   const blocks: ContextBlock[] = []
   const push = (label: string, content: string, maxTokens: number): void => {
@@ -109,58 +135,69 @@ export async function buildChapterContext(input: {
   push(
     '核心设定（不可违背）',
     hard.map((b) => `【${b.kind}｜${b.name}】${b.content}`).join('\n'),
-    Math.min(4500, usable * 0.18)
+    Math.min(cap(usable, 4500), usable * 0.22)
   )
 
-  // L1 人物/势力/道具状态卡
+  // L1 人物/势力/道具状态卡。预算越大，能带上的条目越多
   const entities = bible.filter((b) => !hard.includes(b) && ['character', 'faction', 'item', 'location'].includes(b.kind))
   const mentioned = entities.filter((e) => queryParts.join(' ').includes(e.name))
   const orderedEntities = [...mentioned, ...entities.filter((e) => !mentioned.includes(e) && e.importance >= 4)]
+  const entityLimit = Math.max(24, Math.floor((24 * usable) / BASE_USABLE))
   push(
     '人物与势力档案（含最新状态）',
     orderedEntities
-      .slice(0, 24)
+      .slice(0, entityLimit)
       .map((e) => {
         const state = Object.keys(e.state || {}).length ? `｜状态：${JSON.stringify(e.state)}` : ''
         return `【${e.name}｜${e.kind}】${e.content}${state}（更新至第${e.lastChapterNo || 0}章）`
       })
       .join('\n'),
-    Math.min(3500, usable * 0.14)
+    Math.min(cap(usable, 3500), usable * 0.22)
   )
 
+  // 已经在上面完整注入过的设定，不再通过长程检索重复注入。
+  // 没被上面收录的条目（久未出场、重要度低的配角等）仍然可以靠检索找回。
+  const injected = new Set([...hard, ...orderedEntities.slice(0, entityLimit)].map((b) => b.id))
+  const longRangeHits = hits.filter((h) => {
+    if (h.refType === 'chapter') return !recentIds.has(h.refId)
+    if (h.refType === 'bible') return !injected.has(h.refId)
+    return true
+  })
+
   // L2 全书卷级摘要
-  push(
-    '全书前情（分卷摘要）',
-    volumes.map((v) => `第${v.volumeNo}卷：${v.content}`).join('\n\n'),
-    Math.min(3000, usable * 0.12)
-  )
+  // 卷很多时这块会被截断。离当前越近的剧情越不能丢，所以最近的卷排在最前面，
+  // 被截掉的只会是最早的卷。
+  const volumesByRecency = [...volumes].sort((a, b) => b.volumeNo - a.volumeNo)
+  const volumeLines = volumesByRecency.map((v) => `第${v.volumeNo}卷：${v.content}`)
+  push('全书前情（分卷摘要）', volumeLines.join('\n\n'), Math.min(cap(usable, 3000), usable * 0.15))
 
   // L2.5 既定事实（由各章摘要抽取，不可违背）
   // 去重后按时间取，避免旧的关键事实被新事实挤出上下文
-  const facts = memoryRepo.factsRelevant(book.id, queryParts.join(' '), 40)
+  const facts = memoryRepo.factsRelevant(book.id, queryParts.join(' '), Math.max(40, Math.floor((40 * usable) / BASE_USABLE)))
   push(
     '既定事实',
     facts.map((m) => `- ${m.content}`).join('\n'),
-    Math.min(2200, usable * 0.09)
+    Math.min(cap(usable, 2200), usable * 0.12)
   )
 
-  // L3 最近章节滚动摘要
+  // L3 最近章节滚动摘要。离得越近越详细；预算越大，完整保留的章节越多
   const recentOrdered = [...recent].sort((a, b) => b.chapterNo - a.chapterNo)
+  const fullRecent = Math.max(3, Math.round((3 * usable) / BASE_USABLE))
   const recentText = recentOrdered
     .map((c, idx) => {
-      const detail = idx < 3 ? c.summary : cut(c.summary, Math.max(80, 200 - idx * 20))
+      const detail = idx < fullRecent ? c.summary : cut(c.summary, Math.max(80, 200 - (idx - fullRecent) * 20))
       return `第${c.chapterNo}章 ${c.title}：${detail}`
     })
     .join('\n')
-  push('最近章节脉络', recentText, Math.min(4200, usable * 0.18))
+  push('最近章节脉络', recentText, Math.min(cap(usable, 4200), usable * 0.22))
 
-  // L4 长程检索
+  // L4 长程检索：长篇"记住几百章前的情节"主要靠这一块
   push(
     '相关往事（长程检索）',
     longRangeHits
       .map((h) => (h.refType === 'chapter' ? `第${h.chapterNo}章 ${h.title}：${h.text}` : `【设定】${h.title}：${h.text}`))
       .join('\n'),
-    Math.min(3200, usable * 0.13)
+    Math.min(cap(usable, 3200), usable * 0.2)
   )
 
   // L6 伏笔台账：逾期未回收的排前面并显式标注，逼着模型优先收尾
@@ -173,7 +210,7 @@ export async function buildChapterContext(input: {
     const kind = f.kind ? f.kind + '伏笔' : '伏笔'
     return flag + kind + '「' + f.name + '」（第' + f.plantedChapterNo + '章埋下，' + due + '）：' + f.note
   })
-  push('待回收伏笔', fsLines.join('\n'), Math.min(1400, usable * 0.05))
+  push('待回收伏笔', fsLines.join('\n'), Math.min(cap(usable, 1400), usable * 0.06))
 
   // L5 上一章结尾原文
   if (prev?.content) {

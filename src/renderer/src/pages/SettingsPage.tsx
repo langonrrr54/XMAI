@@ -171,14 +171,29 @@ export default function SettingsPage(): React.ReactNode {
           <div className="section-title">写作策略</div>
         </div>
         <div className="grid gap-3 md:grid-cols-2">
-          <Field label="上下文预算（tokens）" hint="越大越连贯，但成本更高。长篇建议 24000~64000">
-            <input
-              type="number"
-              step={1000}
-              className="input"
-              value={draft.writing.contextBudget}
-              onChange={(e) => setDraft({ ...draft, writing: { ...draft.writing, contextBudget: Number(e.target.value) } })}
-            />
+          <Field label="写作记忆" hint="决定 AI 写每一章时记住多少前文。保持「自动」即可，书越长软件会自动记得越多">
+            <div className="flex items-center gap-3">
+              <select
+                className="input w-40"
+                value={draft.writing.contextBudget > 0 ? 'manual' : 'auto'}
+                onChange={(e) =>
+                  setDraft({ ...draft, writing: { ...draft.writing, contextBudget: e.target.value === 'auto' ? 0 : 32000 } })
+                }
+              >
+                <option value="auto">自动（推荐）</option>
+                <option value="manual">手动设置</option>
+              </select>
+              {draft.writing.contextBudget > 0 && (
+                <input
+                  type="number"
+                  step={1000}
+                  min={6000}
+                  className="input w-32"
+                  value={draft.writing.contextBudget}
+                  onChange={(e) => setDraft({ ...draft, writing: { ...draft.writing, contextBudget: Number(e.target.value) } })}
+                />
+              )}
+            </div>
           </Field>
           <div className="flex flex-col justify-center gap-2 pt-5">
             <label className="flex items-center gap-2 text-[12.5px] text-fg/65">

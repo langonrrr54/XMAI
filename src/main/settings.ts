@@ -32,7 +32,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   writing: {
     autoReview: true,
     consistencyCheck: true,
-    contextBudget: 32000
+    /** 上下文预算；0 表示由软件按书的篇幅自动决定 */
+    contextBudget: 0
   },
   ui: { theme: 'dark', accent: 'amber' }
 }
