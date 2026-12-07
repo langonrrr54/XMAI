@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Check, Loader2, Sparkles, Wand2 } from 'lucide-react'
 import type { ConceptOption, WorkType } from '@shared/types'
+import { firstDraftCount } from '@shared/firstDraft'
 import { Field, Modal } from './ui'
 import { useApp } from '../store/useApp'
 
@@ -70,7 +71,7 @@ export default function NewBookWizard({
   }, [open, isShort])
 
   const requestOptions = async (instant: boolean): Promise<void> => {
-    const auto = instant || !idea.trim()
+    const auto = !idea.trim()
     setLoading(true)
     try {
       const list = await window.api.books.concept({
@@ -88,7 +89,7 @@ export default function NewBookWizard({
       setSelected(0)
       setLoading(false)
       if (instant) {
-        await createWith(list[0])
+        await createWith(list[0], true)
       } else {
         setStep(2)
       }
@@ -98,7 +99,7 @@ export default function NewBookWizard({
     }
   }
 
-  const createWith = async (concept: ConceptOption): Promise<void> => {
+  const createWith = async (concept: ConceptOption, startWriting = false): Promise<void> => {
     setStep(3)
     try {
       const res = await window.api.books.create({
@@ -109,8 +110,20 @@ export default function NewBookWizard({
         autoOutline: true
       })
       await refreshBooks()
-      if (res.warning) toast('info', res.warning)
-      toast('success', `${isShort ? '短故事' : '作品'}《${res.book.title}》已创建`)
+      if (res.warning) {
+        toast('info', `作品已保存。${res.warning}`)
+      } else if (startWriting) {
+        try {
+          await window.api.pipeline.start(res.book.id, 1, firstDraftCount(workType, res.book.targetChapters), {
+            autoReview: true, consistencyCheck: true, untilComplete: false
+          })
+          toast('success', isShort ? '正在写短故事全文' : '正在写开篇样章，完成后可在章节列表阅读')
+        } catch (err) {
+          toast('error', `作品已保存，试写未启动：${(err as Error).message}。可在作品页继续。`)
+        }
+      } else {
+        toast('success', `《${res.book.title}》已创建`)
+      }
       navigate('book', { bookId: res.book.id })
       onClose()
     } catch (err) {
@@ -124,7 +137,7 @@ export default function NewBookWizard({
   return (
     <Modal
       open={open}
-      onClose={loading ? () => undefined : onClose}
+      onClose={loading || step === 3 ? () => undefined : onClose}
       width="max-w-3xl"
       title={
         step === 1
@@ -139,7 +152,7 @@ export default function NewBookWizard({
       }
       subtitle={
         step === 1
-          ? '不需要任何写作经验：点「一键全自动」，剩下的全部交给 AI'
+          ? '不需要任何写作经验：AI 会选题、搭建大纲并写出第一份正文'
           : step === 2
             ? isShort
               ? '短故事只有一篇：确认后直接进入结构与成篇'
@@ -151,7 +164,7 @@ export default function NewBookWizard({
       footer={
         step === 1 ? (
           <>
-            <button className="btn-ghost" onClick={onClose}>
+            <button className="btn-ghost" onClick={onClose} disabled={loading}>
               取消
             </button>
             <button className="btn-ghost" disabled={loading} onClick={() => void requestOptions(false)}>
@@ -183,7 +196,7 @@ export default function NewBookWizard({
                 </div>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-fg/45">
                   题材、受众、文风、书名、简介、标签、封面、设定与{isShort ? '故事结构' : '分卷大纲'}全部由 AI 决定，
-                  你只需要等它把骨架搭好。
+                  随后{isShort ? '写完整篇并审稿' : `试写前 ${firstDraftCount(workType, targetChapters)} 章并逐章审稿`}，完成后可在作品页阅读。
                 </p>
                 <div className="mt-1.5 text-[10.5px] text-fg/25">
                   默认篇幅：{isShort ? `${wordsPerChapter} 字短篇` : `${targetChapters} 章 × ${wordsPerChapter} 字`}
@@ -191,7 +204,7 @@ export default function NewBookWizard({
               </div>
               <button className="btn-primary shrink-0" disabled={loading} onClick={() => void requestOptions(true)}>
                 {loading ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                一键全自动
+                {isShort ? '一键写完整篇' : '一键试写开篇'}
               </button>
             </div>
           </div>

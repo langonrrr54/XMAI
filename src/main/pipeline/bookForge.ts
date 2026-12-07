@@ -28,6 +28,7 @@ export async function generateConcepts(req: ConceptRequest): Promise<ConceptOpti
               count,
               lengthHint: req.lengthHint,
               audience: req.audience,
+              styleHint: req.styleHint,
               genre: req.genre
             })
           : P.conceptUserPrompt({ ...req, count })

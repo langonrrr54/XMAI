@@ -22,6 +22,13 @@ export interface WriteOptions {
   finale?: boolean
 }
 
+export interface WriteResult {
+  chapter: Chapter
+  issues: ConsistencyIssue[]
+  /** 审校环节没有完成（请求失败或模型返回无效结果），章节保持「待审校」 */
+  reviewFailed: boolean
+}
+
 /** 清洗模型输出：去掉章节标题重复、Markdown 围栏与前言 */
 export function cleanNovelText(raw: string, chapterNo: number): string {
   let text = raw.replace(/\r\n/g, '\n').trim()
@@ -44,7 +51,7 @@ function pickChapterNo(bookId: string): number {
   return (last?.chapterNo || 0) + 1
 }
 
-export async function writeChapter(opts: WriteOptions): Promise<{ chapter: Chapter; issues: ConsistencyIssue[] }> {
+export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
   const settings = loadSettings()
   const book = bookRepo.get(opts.bookId)
   if (!book) throw new Error('书籍不存在')
@@ -89,7 +96,7 @@ export async function writeChapter(opts: WriteOptions): Promise<{ chapter: Chapt
   const res = await chatStream(
     settings.model,
     [
-      { role: 'system', content: P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale) },
+      { role: 'system', content: P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale, chapterNo) },
       { role: 'user', content: userPrompt }
     ],
     {
@@ -115,7 +122,7 @@ export async function writeChapter(opts: WriteOptions): Promise<{ chapter: Chapt
         [
           {
             role: 'system',
-            content: `${P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale)}\n\n你已经写了本章前半部分，现在紧接着往下写，直到把本章节拍全部完成。不要重复已写内容，不要重新开头。`
+            content: `${P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale, chapterNo)}\n\n你已经写了本章前半部分，现在紧接着往下写，直到把本章节拍全部完成。不要重复已写内容，不要重新开头。`
           },
           {
             role: 'user',
@@ -166,7 +173,7 @@ async function reviewAndPersist(
   chapterId: string,
   factsDigest: string,
   opts: WriteOptions
-): Promise<{ chapter: Chapter; issues: ConsistencyIssue[] }> {
+): Promise<WriteResult> {
   const settings = loadSettings()
   let chapter = chapterRepo.get(chapterId)
   if (!chapter) throw new Error('章节不存在')
@@ -178,11 +185,18 @@ async function reviewAndPersist(
   chapter = chapterRepo.get(chapterId)!
 
   let issues: ConsistencyIssue[] = []
+  // 审校环节没有完成（请求失败或模型返回无效结果），章节保持「待审校」
+  let reviewFailed = false
   const autoReview = opts.autoReview ?? settings.writing.autoReview
   const doConsistency = opts.consistencyCheck ?? settings.writing.consistencyCheck
   if (autoReview || doConsistency) {
     opts.onPhase?.('review', '一致性审校')
-    issues = await checkConsistency(chapter.content, factsDigest)
+    // 审校失败不中断写作：正文和摘要都已落库，只记录警告。连续写作收尾时会自动补审。
+    issues = await checkConsistency(chapter.content, factsDigest, book.workType, chapterNo, (message) => {
+      reviewFailed = true
+      opts.onPhase?.('review-failed', message)
+      memoryRepo.add(book.id, 'review', message, 2)
+    })
     const serious = issues.filter((i) => i.severity !== 'low')
     if (serious.length) {
       const label = book.workType === 'short' ? '短故事' : `第${chapterNo}章`
@@ -206,22 +220,30 @@ async function reviewAndPersist(
             content: fixed,
             status: 'reviewed'
           })
+          // 修稿后的正文没有再过一遍审校，所以不直接打「已审校」，交给收尾补审复核
           const newDigest = await summarizeChapter(chapterNo, chapter.title, fixed)
           await persistDigest(book, chapter.id, chapterNo, newDigest)
           chapter = chapterRepo.get(chapter.id)!
         }
       } catch (err) {
-        console.warn('[writer] 自动修稿失败', err)
+        // 修稿失败同样不中断写作：原正文已保存，章节保持「待审校」
+        const message = `第 ${chapterNo} 章自动修稿未完成，已保留原正文。${(err as Error).message}`
+        opts.onPhase?.('fix-failed', message)
+        memoryRepo.add(book.id, 'review', message, 2)
       }
+    } else if (!reviewFailed) {
+      // 审校完成且没有需要修的问题
+      chapterRepo.markReviewed(chapter.id)
+      chapter = chapterRepo.get(chapter.id)!
     }
   }
-  return { chapter, issues }
+  return { chapter, issues, reviewFailed }
 }
 
 /**
  * 短故事：一次性写完整篇（不分章、不拆卷、不留连载钩子）
  */
-async function writeShortStory(book: Book, opts: WriteOptions): Promise<{ chapter: Chapter; issues: ConsistencyIssue[] }> {
+async function writeShortStory(book: Book, opts: WriteOptions): Promise<WriteResult> {
   const settings = loadSettings()
   const chapterNo = 1
 

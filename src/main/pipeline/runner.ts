@@ -5,7 +5,9 @@
 import { EventEmitter } from 'node:events'
 import type { Chapter, ConsistencyIssue, EndingJudgement, PipelineEvent, PipelineStatus } from '@shared/types'
 import { cleanNovelText, writeChapter, rewriteChapter } from './chapterWriter'
-import { chapterRepo, bookRepo } from '../db/repo'
+import { chapterRepo, bookRepo, memoryRepo } from '../db/repo'
+import { buildChapterContext } from '../memory/context'
+import { checkConsistency } from '../memory/memoryService'
 import { persistNow } from '../db/database'
 import { ensureChapterTitle, volumeOfChapter } from './bookForge'
 import { judgeEnding } from './ending'
@@ -102,6 +104,59 @@ export class WritingRunner extends EventEmitter {
     } catch (err) {
       console.warn('[runner] 草稿保存失败', err)
     }
+  }
+
+  /**
+   * 收尾补审：写作过程中审校失败的章节（请求超时、限流、模型返回异常）在这里再审一遍。
+   * 仍然失败的章节保持「待审校」，用户可以在章节列表里单独重审。
+   */
+  private async retryPendingReviews(bookId: string): Promise<number> {
+    const pending = chapterRepo.pendingReview(bookId)
+    if (!pending.length) return 0
+    const book = bookRepo.get(bookId)
+    if (!book) return 0
+    let passed = 0
+    this.status.phase = 'review'
+    this.emitEvent('log', `正在补审 ${pending.length} 个未完成审校的章节…`)
+    for (const chapter of pending) {
+      if (this.paused || this.stopping) break
+      const ctrl = new AbortController()
+      this.ctrl = ctrl
+      try {
+        const pack = await buildChapterContext({
+          book,
+          chapterNo: chapter.chapterNo,
+          chapterTitle: chapter.title,
+          outline: chapter.outline,
+          beats: []
+        })
+        const issues = await checkConsistency(
+          chapter.content,
+          pack.factsDigest,
+          book.workType,
+          chapter.chapterNo,
+          undefined,
+          ctrl.signal
+        )
+        if (issues.some((i) => i.severity !== 'low')) {
+          memoryRepo.add(
+            bookId,
+            'review',
+            `第${chapter.chapterNo}章审校：${issues.filter((i) => i.severity !== 'low').map((i) => i.description).join('；')}`,
+            2
+          )
+        }
+        chapterRepo.markReviewed(chapter.id)
+        passed++
+      } catch (err) {
+        if (this.paused || this.stopping) break
+        this.emitEvent('log', `第 ${chapter.chapterNo} 章补审仍未完成：${(err as Error).message}`)
+      } finally {
+        this.ctrl = null
+      }
+    }
+    if (passed) this.emitEvent('log', `补审完成：${passed} 个章节已审校`)
+    return passed
   }
 
   /**
@@ -392,6 +447,7 @@ export class WritingRunner extends EventEmitter {
       }
 
       if (!['done', 'paused', 'idle'].includes(this.status.phase)) {
+        await this.retryPendingReviews(bookId)
         this.status.phase = 'done'
         this.status.message = `本次完成 ${done} 章`
         this.emitEvent('done', this.status.message)

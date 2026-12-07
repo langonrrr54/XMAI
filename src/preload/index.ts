@@ -52,6 +52,7 @@ const api: XmApi = {
     deAiRollback: (chapterId) => invoke('chapters:deAiRollback', chapterId),
     deAiBatch: (bookId, opts) => invoke('chapters:deAiBatch', bookId, opts),
     check: (id) => invoke('chapters:check', id),
+    reviewPending: (bookId) => invoke('chapters:reviewPending', bookId),
     reviewFix: (id, level) => invoke('chapters:reviewFix', id, level)
   },
   bible: {

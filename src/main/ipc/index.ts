@@ -27,7 +27,8 @@ import {
   foreshadowRepo,
   outlineRepo,
   publishRepo,
-  volumeSummaryRepo
+  volumeSummaryRepo,
+  memoryRepo
 } from '../db/repo'
 import { getDataDir, getDbFilePath, persistNow } from '../db/database'
 import { loadSettings, saveSettings } from '../settings'
@@ -421,9 +422,13 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
   handle('chapters:get', (id) => chapterRepo.get(String(id)))
   handle('chapters:save', (id, patch) => {
     const p = patch as Partial<Chapter>
-    if (p.content !== undefined && p.status === undefined) p.status = 'drafted'
+    const chapter = chapterRepo.get(String(id))
+    if (!chapter) throw new Error('章节不存在，无法保存')
+    if (p.content !== undefined && p.status === undefined) {
+      p.status = chapter.status === 'published' || chapter.status === 'reviewed' ? chapter.status : 'drafted'
+    }
     chapterRepo.update(String(id), p)
-    bookRepo.touch(p.bookId || chapterRepo.get(String(id))!.bookId)
+    bookRepo.touch(chapter.bookId)
     return chapterRepo.get(String(id))
   })
   handle('chapters:remove', (id) => {
@@ -625,16 +630,19 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
     const id = String(bookId)
     const book = bookRepo.get(id)
     if (!book) throw new Error('书籍不存在')
-    const options = (opts as { force?: boolean; limit?: number }) || {}
+    const options = (opts as { force?: boolean; limit?: number; chapterIds?: string[] }) || {}
     const force = options.force === true
     const limit = Math.max(1, Math.min(500, Number(options.limit) || 999))
 
+    const selected = options.chapterIds ? new Set(options.chapterIds) : null
+    if (selected && selected.size > 500) throw new Error('单次最多处理 500 章，请减少选择')
     let targets = force
       ? chapterRepo
-          .list(id)
+          .list(id, true)
           .filter((c) => c.content.trim() && c.status !== 'planned')
           .map((c) => ({ id: c.id, chapterNo: c.chapterNo, title: c.title }))
       : deaiRepo.pendingChapters(id)
+    if (selected) targets = targets.filter((c) => selected.has(c.id))
     targets = targets.slice(0, limit)
     if (!targets.length) {
       return { processed: 0, failed: 0, skipped: 0, message: '没有需要处理的章节（都已去过AI味）' }
@@ -750,7 +758,9 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
           beats: []
         })
         taskCenter.update(task.id, { phase: 'checking', message: '正在逐条比对设定…' })
-        const issues = await checkConsistency(chapter.content, pack.factsDigest)
+        const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
+        // 审校完成就打标记，章节列表显示「已审校」；正文之后再被修改时标记自动失效
+        chapterRepo.markReviewed(chapter.id)
         return {
           result: issues,
           message: issues.length ? `发现 ${issues.length} 个问题` : '未发现明显冲突'
@@ -763,6 +773,63 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
    * 手动审校 + 自动修稿（一步完成）。
    * 任务中心记录阶段：审校 → 修稿 → 重建记忆，切页可见。
    */
+  handle('chapters:reviewPending', async (bookId) => {
+    const id = String(bookId)
+    const book = bookRepo.get(id)
+    if (!book) throw new Error('书籍不存在')
+    return runTask(
+      {
+        kind: 'review',
+        title: `批量审校 · ${book.title}`,
+        bookId: book.id
+      },
+      async (task) => {
+        const pending = chapterRepo.pendingReview(id)
+        taskCenter.update(task.id, { total: pending.length, message: `共 ${pending.length} 章待审校` })
+        const errors: { chapterNo: number; error: string }[] = []
+        let reviewed = 0
+        for (const chapter of pending) {
+          if (taskCenter.get(task.id)?.status === 'cancelled') break
+          taskCenter.update(task.id, {
+            phase: 'checking',
+            message: `正在审校第 ${chapter.chapterNo} 章…`,
+            detail: `${reviewed + errors.length + 1}/${pending.length}`
+          })
+          try {
+            const pack = await buildChapterContext({
+              book,
+              chapterNo: chapter.chapterNo,
+              chapterTitle: chapter.title,
+              outline: chapter.outline,
+              beats: []
+            })
+            const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
+            const serious = issues.filter((i) => i.severity !== 'low')
+            if (serious.length) {
+              memoryRepo.add(
+                book.id,
+                'review',
+                `${book.workType === 'short' ? '短故事' : `第${chapter.chapterNo}章`}审校：${serious.map((i) => i.description).join('；')}`,
+                2
+              )
+            }
+            chapterRepo.markReviewed(chapter.id)
+            reviewed++
+          } catch (err) {
+            errors.push({ chapterNo: chapter.chapterNo, error: (err as Error).message })
+          }
+        }
+        bookRepo.touch(book.id)
+        return {
+          result: { reviewed, failed: errors.length, remaining: chapterRepo.pendingReview(id).length, errors },
+          message: errors.length
+            ? `已审校 ${reviewed} 章，${errors.length} 章审校未完成`
+            : `已审校 ${reviewed} 章`
+        }
+      }
+    )
+  })
+
   handle('chapters:reviewFix', async (id, level) => {
     const chapterId = String(id)
     const chapter = chapterRepo.get(chapterId)
@@ -796,7 +863,7 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
           beats: []
         })
         taskCenter.update(task.id, { phase: 'checking', message: '正在审校…' })
-        const issues = await checkConsistency(chapter.content, pack.factsDigest)
+        const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
         const targets = issuesToFix(issues, minLevel)
         if (!targets.length) {
           const clean: ReviewFixResult = { chapter: chapterRepo.get(chapterId), issues, fixed: false, fixedCount: 0 }

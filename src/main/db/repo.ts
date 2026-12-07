@@ -196,6 +196,7 @@ interface ChapterRow {
   key_events: string
   search_terms: string
   deai_done_at: number
+  review_done_at?: number
   created_at: number
   updated_at: number
 }
@@ -215,6 +216,7 @@ function mapChapter(r: ChapterRow): Chapter {
     keyEvents: j<string[]>(r.key_events, []),
     searchTerms: j<string[]>(r.search_terms || '[]', []),
     deaiDoneAt: Number(r.deai_done_at || 0),
+    reviewDoneAt: Number(r.review_done_at || 0),
     createdAt: r.created_at,
     updatedAt: r.updated_at
   }
@@ -222,7 +224,7 @@ function mapChapter(r: ChapterRow): Chapter {
 
 export const chapterRepo = {
   list(bookId: string, withContent = false): Chapter[] {
-    const cols = withContent ? '*' : 'id,book_id,volume_no,chapter_no,title,outline,status,word_count,summary,key_events,search_terms,deai_done_at,created_at,updated_at'
+    const cols = withContent ? '*' : 'id,book_id,volume_no,chapter_no,title,outline,status,word_count,summary,key_events,search_terms,deai_done_at,review_done_at,created_at,updated_at'
     const rows = allRaw<ChapterRow>(`SELECT ${cols} FROM chapters WHERE book_id=? ORDER BY chapter_no ASC`, [bookId])
     return rows.map((r) => mapChapter({ ...r, content: r.content ?? '' }))
   },
@@ -273,8 +275,10 @@ export const chapterRepo = {
     const t = now()
     const content = input.content ?? existed?.content ?? ''
     if (existed) {
+      // 正文变了就得重新审校：保存 / 重写 / 去AI味都走这里，review_done_at 随之清零
+      const contentChanged = content !== existed.content
       runRaw(
-        `UPDATE chapters SET volume_no=?, title=?, outline=?, content=?, status=?, word_count=?, summary=?, key_events=?, search_terms=?, updated_at=? WHERE id=?`,
+        `UPDATE chapters SET volume_no=?, title=?, outline=?, content=?, status=?, word_count=?, summary=?, key_events=?, search_terms=?, review_done_at=?, updated_at=? WHERE id=?`,
         [
           input.volumeNo ?? existed.volumeNo,
           input.title ?? existed.title,
@@ -285,6 +289,7 @@ export const chapterRepo = {
           input.summary ?? existed.summary,
           JSON.stringify(input.keyEvents ?? existed.keyEvents),
           JSON.stringify(input.searchTerms ?? existed.searchTerms ?? []),
+          contentChanged ? 0 : existed.reviewDoneAt || 0,
           t,
           existed.id
         ]
@@ -318,8 +323,10 @@ export const chapterRepo = {
     const cur = chapterRepo.get(id)
     if (!cur) throw new Error('章节不存在')
     const next = { ...cur, ...patch }
+    // 正文变了就得重新审校
+    const contentChanged = next.content !== cur.content
     runRaw(
-      `UPDATE chapters SET volume_no=?, title=?, outline=?, content=?, status=?, word_count=?, summary=?, key_events=?, search_terms=?, updated_at=? WHERE id=?`,
+      `UPDATE chapters SET volume_no=?, title=?, outline=?, content=?, status=?, word_count=?, summary=?, key_events=?, search_terms=?, review_done_at=?, updated_at=? WHERE id=?`,
       [
         next.volumeNo,
         next.title,
@@ -330,10 +337,22 @@ export const chapterRepo = {
         next.summary,
         JSON.stringify(next.keyEvents),
         JSON.stringify(next.searchTerms || []),
+        contentChanged ? 0 : cur.reviewDoneAt || 0,
         now(),
         id
       ]
     )
+  },
+  /** 审校成功后打标记；正文之后再被修改时自动失效 */
+  markReviewed(id: string): void {
+    runRaw('UPDATE chapters SET review_done_at=? WHERE id=?', [now(), id])
+  },
+  /** 有正文但还没审成功过的章节（审校失败，或正文改过之后还没重审） */
+  pendingReview(bookId: string): Chapter[] {
+    return allRaw<ChapterRow>(
+      `SELECT * FROM chapters WHERE book_id=? AND status <> 'planned' AND content <> '' AND review_done_at=0 ORDER BY chapter_no ASC`,
+      [bookId]
+    ).map(mapChapter)
   },
   remove(id: string): void {
     runRaw('DELETE FROM chapters WHERE id=?', [id])

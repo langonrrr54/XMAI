@@ -98,6 +98,8 @@ export interface Chapter {
   searchTerms?: string[]
   /** 最后一次去AI味完成时间戳；0 = 没做过 */
   deaiDoneAt?: number
+  /** 最后一次审校完成时间戳；0 = 待审校（没审成功过，或正文改过之后还没重审） */
+  reviewDoneAt?: number
   createdAt: number
   updatedAt: number
 }

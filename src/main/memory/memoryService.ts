@@ -182,24 +182,41 @@ export async function refreshVolumeSummary(bookId: string, volumeNo: number): Pr
   }
 }
 
-/** 审校：返回确定存在的问题 */
-export async function checkConsistency(content: string, facts: string): Promise<ConsistencyIssue[]> {
+/**
+ * 审校：返回确定存在的问题。
+ * 自动写作流程不应因审校环节失败而丢掉后续章节：onError 记录警告后按"未发现问题"继续；
+ * 用户在编辑器手动发起审校时不传 onError，失败会如实抛出。
+ */
+export async function checkConsistency(
+  content: string,
+  facts: string,
+  workType: Book['workType'],
+  chapterNo: number,
+  onError?: (message: string) => void,
+  signal?: AbortSignal
+): Promise<ConsistencyIssue[]> {
   const settings = loadSettings().model
   try {
     const res = await chat(settings, [
-      { role: 'system', content: P.reviewSystem() },
+      { role: 'system', content: P.reviewSystem(workType, chapterNo) },
       { role: 'user', content: P.reviewUserPrompt(content, facts) }
     ], {
       purpose: 'judge',
       temperature: 0.1,
       // 长章要更多预算装问题清单，否则 JSON 会被截断导致审校结果为空
       maxTokens: Math.min(4096, Math.max(1200, Math.ceil(content.length * 0.35))),
-      json: true
+      json: true,
+      signal
     })
     const data = extractJson<{ issues?: ConsistencyIssue[]; score?: number }>(res.content)
-    return (data.issues || []).filter((i) => i && i.description).slice(0, 20)
+    if (!Array.isArray(data?.issues) || !data.issues.every(i => i && typeof i.description === 'string' && i.description.trim() && ['low', 'medium', 'high'].includes(i.severity))) {
+      throw new Error('模型未返回有效的问题清单')
+    }
+    return data.issues.slice(0, 20)
   } catch (err) {
-    console.warn('[memory] 一致性审校失败', err)
+    const message = `第 ${chapterNo} 章审校未完成，请在编辑器重试。${(err as Error).message}`
+    if (!onError) throw new Error(message)
+    onError(message)
     return []
   }
 }

@@ -152,7 +152,7 @@ export interface XmApi {
     /** 批量去AI味；force=true 才重跑已处理过的章节 */
     deAiBatch(
       bookId: string,
-      opts?: { force?: boolean; limit?: number }
+      opts?: { force?: boolean; limit?: number; chapterIds?: string[] }
     ): Promise<{ processed: number; failed: number; skipped: number; message: string; errors?: { chapterNo: number; error: string }[] }>
     /** 去 AI 味：只返回改写预览，不写库 */
     deAi(
@@ -160,6 +160,8 @@ export interface XmApi {
       hint?: string
     ): Promise<{ text: string; changed: boolean; beforeLength: number; afterLength: number }>
     check(id: string): Promise<ConsistencyIssue[]>
+    /** 审校本书所有待审校章节（审校失败过的、或正文改过之后还没重审的） */
+    reviewPending(bookId: string): Promise<{ reviewed: number; failed: number; remaining: number; errors?: { chapterNo: number; error: string }[] }>
     /** 审校并按级别自动修稿（high = 只修严重；medium = 严重+中等） */
     reviewFix(
       id: string,

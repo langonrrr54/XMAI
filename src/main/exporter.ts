@@ -15,8 +15,10 @@ export interface ExportResult {
   chapters: number
 }
 
-const safeName = (name: string): string =>
-  (name || '未命名').replace(/[\\/:*?"<>|\r\n]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || '未命名'
+function safeName(name: string): string {
+  const base = (name || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80).replace(/[. ]+$/, '') || '未命名'
+  return /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(base) ? `_${base}` : base
+}
 
 const escapeXml = (s: string): string =>
   s
@@ -56,7 +58,7 @@ export function buildTxt(bookId: string): { data: Buffer; filename: string; chap
   }
 
   // UTF-8 BOM + CRLF，保证 Windows 记事本正常识别换行与编码
-  const text = '﻿' + lines.join('\r\n')
+  const text = '﻿' + lines.join('\n').replace(/\r\n|\r|\n/g, '\r\n')
   return { data: Buffer.from(text, 'utf8'), filename: `${safeName(title)}.txt`, chapters: chapters.length }
 }
 
@@ -144,8 +146,7 @@ function zipStore(entries: ZipEntry[]): Buffer {
 
 function paragraphs(text: string): string {
   return text
-    .replace(/\r/g, '')
-    .split('\n')
+    .split(/\r\n|\r|\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => `<p>${escapeXml(line)}</p>`)

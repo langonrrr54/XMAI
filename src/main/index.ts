@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, dialog, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { backupDaily, closeDatabase, initDatabase } from './db/database'
@@ -105,7 +105,16 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     app.setAppUserModelId('com.xiongmao.aiwriter')
-    await initDatabase()
+    try {
+      const recovered = await initDatabase()
+      if (recovered) {
+        await dialog.showMessageBox({ type: 'info', message: '已从快照恢复书库', detail: `使用的快照：${recovered}\n请核对最近编辑的章节。` })
+      }
+    } catch (err) {
+      dialog.showErrorBox('书库打开失败', err instanceof Error ? err.message : String(err))
+      app.quit()
+      return
+    }
     backupDaily()
     // 启动时自动对齐索引：换了向量模型也不用用户手动重建
     void (async () => {

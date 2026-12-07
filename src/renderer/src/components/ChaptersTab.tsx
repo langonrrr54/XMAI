@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BookOpen, Copy, FileText, ListPlus, Loader2, PenLine, RefreshCw, Sparkles, Wand2 } from 'lucide-react'
+import { BookOpen, Copy, FileText, ListPlus, Loader2, PenLine, RefreshCw, ShieldCheck, Sparkles, Wand2 } from 'lucide-react'
 import type { Book, Chapter, OutlineNode } from '@shared/types'
 import { useApp } from '../store/useApp'
 import { EmptyState, Modal, StatusDot } from './ui'
@@ -58,6 +58,21 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
       await load()
     } catch (err) {
       toast('error', `细纲生成失败：${(err as Error).message}`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  /** 把审校失败过的、或正文改过之后还没重审的章节再审一遍 */
+  const reviewPending = async (): Promise<void> => {
+    setBusy('review')
+    try {
+      const res = await window.api.chapters.reviewPending(book.id)
+      if (res.failed) toast('info', `已审校 ${res.reviewed} 章，${res.failed} 章审校未完成，可稍后再试`)
+      else toast('success', `已审校 ${res.reviewed} 章`)
+      await load()
+    } catch (err) {
+      toast('error', `补审失败：${(err as Error).message}`)
     } finally {
       setBusy('')
     }
@@ -149,6 +164,16 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
                     <span className="text-emerald-300/50">已入记忆库</span>
                   </>
                 )}
+                {written && (
+                  <>
+                    <span>·</span>
+                    {(ch!.reviewDoneAt || 0) > 0 ? (
+                      <span className="text-emerald-300/50">已审校</span>
+                    ) : (
+                      <span className="text-amber-300/70">待审校</span>
+                    )}
+                  </>
+                )}
                 {ch && (
                   <>
                     <span>·</span>
@@ -200,13 +225,22 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
     )
   }
 
+  // 有正文但还没审成功过的章节（审校失败，或正文改过之后还没重审）
+  const needsReview = chapters.filter((c) => c.status !== 'planned' && c.wordCount > 0 && !(c.reviewDoneAt || 0)).length
+
   return (
     <div className="mx-auto max-w-[1100px] px-6 py-5">
       <div className="mb-4 flex items-center gap-2">
         <div className="text-[12px] text-fg/35">
           共 {chapters.length} 章 · 待写细纲 {pending.length} 章
+          {needsReview > 0 && <span className="text-amber-300/70"> · 待审校 {needsReview} 章</span>}
         </div>
         <div className="flex-1" />
+        {needsReview > 0 && (
+          <button className="btn-ghost btn-sm" disabled={locked} onClick={() => void reviewPending()}>
+            {busy === 'review' ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />} 补审 {needsReview} 章
+          </button>
+        )}
         <button className="btn-ghost btn-sm" onClick={() => void load()}>
           <RefreshCw size={13} /> 刷新
         </button>
@@ -265,6 +299,16 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
                     <>
                       <span>·</span>
                       <span className="text-emerald-300/40">已入记忆库</span>
+                    </>
+                  )}
+                  {c.status !== 'planned' && c.wordCount > 0 && (
+                    <>
+                      <span>·</span>
+                      {(c.reviewDoneAt || 0) > 0 ? (
+                        <span className="text-emerald-300/50">已审校</span>
+                      ) : (
+                        <span className="text-amber-300/70">待审校</span>
+                      )}
                     </>
                   )}
                   {(c.deaiDoneAt || 0) > 0 && (

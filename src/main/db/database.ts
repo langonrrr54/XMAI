@@ -33,37 +33,76 @@ export function getDataDir(): string {
   return path.join(app.getPath('userData'), 'data')
 }
 
-export async function initDatabase(): Promise<void> {
+function openBookDatabase(sql: SqlJsStatic, file: string): { db: Database; recoveredFrom?: string } {
+  const invalid: string[] = []
+  function tryOpen(candidate: string): Database | null {
+    if (!fs.existsSync(candidate)) return null
+    const bytes = fs.readFileSync(candidate) // 文件访问错误交给启动入口报告
+    let db: Database | undefined
+    try {
+      if (!bytes.length) throw new Error('空文件')
+      db = new sql.Database(bytes)
+      // sql.js 延迟读取页，构造成功并不能证明文件是有效书库。
+      const check = db.exec('PRAGMA quick_check(1)')[0]?.values[0]?.[0]
+      if (check !== 'ok') throw new Error(String(check))
+      if (!db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='books'").length) {
+        throw new Error('缺少书库表')
+      }
+      return db
+    } catch (err) {
+      db?.close()
+      invalid.push(candidate)
+      console.warn('[db] 跳过无效书库', candidate, err)
+      return null
+    }
+  }
+
+  const primary = tryOpen(file)
+  if (primary) return { db: primary }
+  const tmp = `${file}.tmp`
+  const backupDir = path.join(path.dirname(file), 'backups')
+  const backups = fs.existsSync(backupDir) ? fs.readdirSync(backupDir)
+    .filter((name) => /^xiongmao-\d{4}-\d{2}-\d{2}\.db$/.test(name))
+    .sort().reverse().map((name) => path.join(backupDir, name)) : []
+  for (const candidate of [tmp, ...backups]) {
+    const recovered = tryOpen(candidate)
+    if (!recovered) continue
+    // 首次保存会替换主库与 .tmp；留下损坏现场和可独立使用的临时快照。
+    const stamp = Date.now()
+    for (const original of invalid.filter((name) => name === file || name === tmp)) {
+      fs.copyFileSync(original, `${original}.broken-${stamp}`, fs.constants.COPYFILE_EXCL)
+    }
+    if (candidate === tmp) fs.copyFileSync(tmp, `${file}.recovered-${stamp}`, fs.constants.COPYFILE_EXCL)
+    console.warn('[db] 书库已从快照恢复', candidate)
+    return { db: recovered, recoveredFrom: candidate }
+  }
+  if (invalid.length) throw new Error(`书库及可用快照均未通过校验，原文件已保留。请检查：${path.dirname(file)}`)
+  return { db: new sql.Database() }
+}
+
+export async function initDatabase(): Promise<string | undefined> {
   SQL = await initSqlJs({ locateFile: () => resolveWasm() })
   const dir = getDataDir()
   fs.mkdirSync(dir, { recursive: true })
   dbFile = path.join(dir, 'xiongmao.db')
 
-  if (fs.existsSync(dbFile)) {
-    try {
-      raw = new SQL.Database(new Uint8Array(fs.readFileSync(dbFile)))
-    } catch (err) {
-      console.error('[db] 数据库损坏，已备份并重建', err)
-      fs.copyFileSync(dbFile, `${dbFile}.broken-${Date.now()}`)
-      raw = new SQL.Database()
-    }
-  } else if (fs.existsSync(`${dbFile}.tmp`)) {
-    // 上次写盘在重命名阶段中断，使用临时文件恢复
-    try {
-      raw = new SQL.Database(new Uint8Array(fs.readFileSync(`${dbFile}.tmp`)))
-      console.warn('[db] 从 .tmp 恢复数据库')
-    } catch {
-      raw = new SQL.Database()
-    }
-  } else {
-    raw = new SQL.Database()
+  const opened = openBookDatabase(SQL, dbFile)
+  raw = opened.db
+  try {
+    raw.run('PRAGMA foreign_keys = ON;')
+    raw.exec(SCHEMA_SQL)
+    migrate()
+    if (!persistNow()) throw new Error(`书库无法写入，请检查磁盘空间和文件权限：${dbFile}`)
+  } catch (err) {
+    // 启动失败时丢弃未完成的迁移，退出钩子也不应写回它。
+    if (persistTimer) clearTimeout(persistTimer)
+    persistTimer = null
+    raw.close()
+    raw = null
+    throw err
   }
-
-  raw.run('PRAGMA foreign_keys = ON;')
-  raw.exec(SCHEMA_SQL)
-  migrate()
-  persistNow()
   console.log('[db] ready at', dbFile)
+  return opened.recoveredFrom
 }
 
 function migrate(): void {
@@ -157,7 +196,15 @@ function migrate(): void {
   if (current < 6) {
     const cols = allRaw<{ name: string }>('PRAGMA table_info(chapters)')
     if (!cols.some((c) => c.name === 'search_terms')) {
-      execRaw("ALTER TABLE chapters ADD COLUMN search_terms TEXT NOT NULL DEFAULT '[]'")
+      execRaw('ALTER TABLE chapters ADD COLUMN search_terms TEXT NOT NULL DEFAULT \'[]\'')
+    }
+  }
+
+  // v7：章节审校完成时间（0 = 待审校）
+  if (current < 7) {
+    const cols = allRaw<{ name: string }>('PRAGMA table_info(chapters)')
+    if (!cols.some((c) => c.name === 'review_done_at')) {
+      execRaw('ALTER TABLE chapters ADD COLUMN review_done_at INTEGER NOT NULL DEFAULT 0')
     }
   }
 
@@ -214,10 +261,11 @@ export function markDirty(): void {
   }, 700)
 }
 
-export function persistNow(): void {
-  if (!raw || !dbFile) return
+export function persistNow(): boolean {
+  if (!raw || !dbFile) return false
   try {
     const data = Buffer.from(raw.export())
+    raw.run('PRAGMA foreign_keys = ON;') // export 会重开连接并重置 PRAGMA
     const tmp = `${dbFile}.tmp`
     fs.writeFileSync(tmp, data)
     try {
@@ -229,12 +277,14 @@ export function persistNow(): void {
         fs.unlinkSync(tmp)
       } catch (copyErr) {
         console.error('[db] 持久化失败（重命名与复制均失败）', renameErr, copyErr)
-        return
+        return false
       }
     }
     dirty = false
+    return true
   } catch (err) {
     console.error('[db] 持久化失败', err)
+    return false
   }
 }
 

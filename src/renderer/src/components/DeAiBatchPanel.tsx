@@ -75,11 +75,11 @@ export default function DeAiBatchPanel({
 
   const clearSelection = (): void => setSelected(new Set())
 
-  const runBatch = async (ids: string[]): Promise<void> => {
+  const runBatch = async (ids: string[], force = false): Promise<void> => {
     if (!ids.length) return
     setBusy('batch')
     try {
-      const res = await window.api.chapters.deAiBatch(book.id, { limit: ids.length })
+      const res = await window.api.chapters.deAiBatch(book.id, { chapterIds: ids, force })
       if (res.processed) toast('success', `批量去AI味完成：${res.processed} 章${res.failed ? `，失败 ${res.failed} 章` : ''}`)
       else toast('info', res.message)
       setSelected(new Set())
@@ -96,6 +96,10 @@ export default function DeAiBatchPanel({
     setBusy(id)
     try {
       const preview = await window.api.chapters.deAi(id)
+      if (!preview.changed) {
+        toast('info', '改写稿没有通过检查，已保留原文')
+        return
+      }
       const adopted = await window.api.chapters.deAiAdopt(id, preview.text)
       if (adopted.chapter) toast('success', `第 ${adopted.chapter.chapterNo} 章已去AI味`)
       await load()
@@ -194,7 +198,7 @@ export default function DeAiBatchPanel({
               onClick={() => {
                 const ids = Array.from(selected)
                 setOpen(false)
-                void runBatch(ids)
+                void runBatch(ids, true)
               }}
             >
               <Check size={14} /> 处理选中的 {selected.size} 章

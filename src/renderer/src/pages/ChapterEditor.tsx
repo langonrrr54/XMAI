@@ -76,10 +76,9 @@ export default function ChapterEditor(): React.ReactNode {
       if (!chapter) return false
       setSaving(true)
       try {
-        // 保留已审校 / 已发布状态：只改正文时不该把 reviewed 降级成 drafted
-        const keepStatus =
-          chapter.status === 'published' ? 'published' : chapter.status === 'reviewed' ? 'reviewed' : 'drafted'
-        const updated = await window.api.chapters.save(chapter.id, { title, content, outline, status: keepStatus })
+        const updated = await window.api.chapters.save(chapter.id, { title, content, outline })
+        const latest = snapshot.current
+        if (latest.chapterId !== chapter.id || latest.title !== title || latest.content !== content || latest.outline !== outline) return false
         if (updated) setChapter(updated)
         setDirty(false)
         setSavedAt(Date.now())
@@ -120,16 +119,11 @@ export default function ChapterEditor(): React.ReactNode {
       if (!dirtyRef.current) return
       const s = snapshot.current
       if (!s.chapterId) return
-      dirtyRef.current = false
-      // 切页兜底保存：同样保留审校/发布状态
-      const keep =
-        chapter?.status === 'published' ? 'published' : chapter?.status === 'reviewed' ? 'reviewed' : 'drafted'
       void window.api.chapters.save(s.chapterId, {
         title: s.title,
         content: s.content,
-        outline: s.outline,
-        status: keep
-      })
+        outline: s.outline
+      }).catch((err: Error) => toast('error', `草稿保存失败：${err.message}`))
     }
     const onHide = (): void => {
       if (document.visibilityState === 'hidden') flushDraft()
@@ -185,6 +179,9 @@ export default function ChapterEditor(): React.ReactNode {
       const found = await window.api.chapters.check(chapter.id)
       setIssues(found)
       setShowIssues(true)
+      // 审校完成后章节会打上「已审校」标记，重新读取以刷新顶部状态
+      const fresh = await window.api.chapters.get(chapter.id)
+      if (fresh && !dirtyRef.current) setChapter(fresh)
       if (!found.length) toast('success', '未发现明显冲突，与设定库一致')
     } catch (err) {
       toast('error', `审校失败：${(err as Error).message}`)
@@ -250,7 +247,6 @@ export default function ChapterEditor(): React.ReactNode {
           changed: payload.changed
         })
         setDeAiOpen(true)
-        toast('info', '去AI味已完成，这是刚才的结果')
       }
     }
 
@@ -260,6 +256,10 @@ export default function ChapterEditor(): React.ReactNode {
         consumedTask.current = latest.id
         setIssues(payload.issues)
         setShowIssues(true)
+        // 审校完成后章节会打上「已审校」标记，重新读取以刷新顶部状态
+        void window.api.chapters.get(chapterId).then((fresh) => {
+          if (fresh && !dirtyRef.current) setChapter(fresh)
+        })
       }
     }
   }, [tasks, chapterId])
@@ -283,14 +283,14 @@ export default function ChapterEditor(): React.ReactNode {
   }
 
   const adoptDeAi = async (): Promise<void> => {
-    if (!chapter || !deAiText) return
-    setContent(deAiText)
-    setDirty(true)
-    setDeAiOpen(false)
+    if (!chapter || !deAiText || !deAiMeta?.changed || busy) return
+    setBusy('deai')
     try {
       // 走专用接口：备份原稿 + 打「已去AI味」标记 + 重建记忆，一步完成
       const adopted = await window.api.chapters.deAiAdopt(chapter.id, deAiText)
       if (adopted.chapter) {
+        setContent(adopted.chapter.content)
+        setDeAiOpen(false)
         setChapter(adopted.chapter)
         setSavedAt(adopted.chapter.updatedAt)
         setDirty(false)
@@ -298,6 +298,8 @@ export default function ChapterEditor(): React.ReactNode {
       }
     } catch (err) {
       toast('error', `保存失败：${(err as Error).message}`)
+    } finally {
+      setBusy('')
     }
   }
 
@@ -361,6 +363,16 @@ export default function ChapterEditor(): React.ReactNode {
             <span>{words} 字</span>
             <span>·</span>
             <span>{cnStatus(chapter.status)}</span>
+            {chapter.status !== 'planned' && chapter.wordCount > 0 && (
+              <>
+                <span>·</span>
+                {(chapter.reviewDoneAt || 0) > 0 ? (
+                  <span className="text-emerald-300/50">已审校</span>
+                ) : (
+                  <span className="text-amber-300/70">{dirty ? '有修改，待重审' : '待审校'}</span>
+                )}
+              </>
+            )}
             <span>·</span>
             <span>{saving ? '保存中…' : dirty ? '有未保存修改' : `已保存 ${fmtTime(savedAt)}`}</span>
           </div>
@@ -504,7 +516,7 @@ export default function ChapterEditor(): React.ReactNode {
         title="去AI味 · 改写预览"
         subtitle={deAiMeta ? `原文 ${deAiMeta.before} 字 → 改写 ${deAiMeta.after} 字` : ''}
         onClose={() => setDeAiOpen(false)}
-        width="max-w-3xl"
+        width="max-w-5xl"
         footer={
           <>
             <button className="btn-ghost" onClick={() => setDeAiOpen(false)}>
@@ -513,7 +525,7 @@ export default function ChapterEditor(): React.ReactNode {
             <button className="btn-ghost" onClick={() => void navigator.clipboard.writeText(deAiText).then(() => toast('success', '已复制改写稿'))}>
               <ClipboardCopy size={14} /> 复制改写稿
             </button>
-            <button className="btn-primary" onClick={() => void adoptDeAi()}>
+            <button className="btn-primary" disabled={!deAiMeta?.changed || !!busy} onClick={() => void adoptDeAi()}>
               <Check size={14} /> 采纳并保存
             </button>
           </>
@@ -521,20 +533,20 @@ export default function ChapterEditor(): React.ReactNode {
       >
         <div className="grid gap-3 md:grid-cols-2">
           <div>
-            <div className="mb-1.5 text-[11px] text-fg/35">原文</div>
-            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-line/8 bg-fg/[0.02] p-3 font-serif-cn text-[13px] leading-[1.9] text-fg/55">
+            <div className="mb-1.5 text-[12px] text-fg/70">原文</div>
+            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-line/8 bg-fg/[0.02] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/85">
               {content}
             </div>
           </div>
           <div>
-            <div className="mb-1.5 text-[11px] text-accent/70">改写后</div>
-            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-accent/25 bg-accent/[0.04] p-3 font-serif-cn text-[13px] leading-[1.9] text-fg/85">
+            <div className="mb-1.5 text-[12px] text-accent">改写后</div>
+            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-accent/25 bg-accent/[0.04] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/90">
               {deAiText}
             </div>
           </div>
         </div>
-        <p className="mt-3 text-[10.5px] leading-relaxed text-fg/25">
-          只改表达手法，不动情节、人名与设定。采纳前原文不会被覆盖，取消即丢弃。
+        <p className="mt-3 text-[12px] leading-relaxed text-fg/60">
+          {deAiMeta?.changed ? '请对照情节、人名和设定。采纳后会备份原稿。' : '改写内容与原文相同，或篇幅变化过大。已保留原文，可取消后重试。'}
         </p>
       </Modal>
 

@@ -265,7 +265,7 @@ export function endingJudgeUserPrompt(input: {
 
 /* ------------------------- 正文 ------------------------- */
 
-export function writerSystem(style: StyleProfile | null, wordsPerChapter: number, finale = false): string {
+export function writerSystem(style: StyleProfile | null, wordsPerChapter: number, finale = false, chapterNo = 2): string {
   const styleBlock = style
     ? `【本书文风卡】
 - 叙事基调：${style.tone}
@@ -289,7 +289,9 @@ export function writerSystem(style: StyleProfile | null, wordsPerChapter: number
     '你是一位日更过万字的职业网文作者，正在续写一部长篇连载。',
     styleBlock,
     `【字数】正文 ${Math.round(wordsPerChapter * 0.9)}~${Math.round(wordsPerChapter * 1.15)} 个汉字。`,
-    `【读者】追更读者，已经读过前文，不需要重新介绍世界观。`,
+    chapterNo === 1
+      ? '【读者】初次打开本书。从一个具体场景开始，让读者看清主角想做什么、遇到什么阻力。通过选择和后果介绍设定。'
+      : '【读者】追更读者，已经读过前文，不需要重新介绍世界观。',
     finaleBlock,
     NOVEL_RULES,
     '【记忆使用规则】上下文给出的"设定库/摘要/伏笔"是既定事实，不得改写；如果需要新设定，只能补充细节，不能推翻旧设定。'
@@ -326,7 +328,7 @@ export function chapterUserPrompt(input: {
 
 /* ------------------------- 审校 ------------------------- */
 
-export function reviewSystem(): string {
+export function reviewSystem(workType: 'novel' | 'short', chapterNo: number): string {
   return [
     '你是连载小说的责任编辑，负责在发布前找错。',
     '请只报告"确定的问题"，不要为了凑数编造。检查维度：',
@@ -336,6 +338,12 @@ export function reviewSystem(): string {
     '4. 逻辑：因果断裂、动机不足、巧合过多；',
     '5. 重复：与前文重复的情节或桥段；',
     '6. 文风：AI 腔、总结式叙述、说教。',
+    workType === 'short'
+      ? '从短故事读者视角检查：核心事件是否有结果，反转能否在前文找到依据，结尾是否回应开篇。'
+      : chapterNo <= 3
+        ? '从首次阅读者视角检查：能否跟上主角的处境和选择，开篇提出的问题有没有进展，哪里可能因信息不足而看不懂。'
+        : '检查本章是否推进了人物选择或事件结果，留意只有前情复述的段落。',
+    '读者体验问题归入 logic 或 style。引用原文，说明影响，给出一条可执行的修改建议。不要预测阅读量或收益。',
     OUTPUT_JSON_ONLY,
     'JSON 结构：{"issues":[{"type":"setting|timeline|character|power|logic|repetition|style","severity":"low|medium|high","description":"","evidence":"","suggestion":""}],"score":0}',
     'score 为 0~100 的整体质量分。'
@@ -487,14 +495,16 @@ export function conceptAutoPrompt(input: {
   lengthHint?: number
   audience?: string
   genre?: string
+  styleHint?: string
 }): string {
   const channel = input.workType === 'short' ? '番茄短故事频道' : '番茄免费阅读长篇小说'
   return [
     '【模式】全自动选题',
-    '用户没有任何写作经验，也没有提供灵感、题材或风格要求，并要求全部由你决定。',
-    `请你先判断${channel}近期有效的题材与情绪需求，再自主决定：题材、受众、叙事文风、主角设定、金手指（若需要）与核心冲突。`,
+    '用户希望你自主选题。有偏好时采用给定偏好。',
+    `请围绕${channel}读者的阅读动机设计故事。当前没有实时榜单数据。请自主决定：题材、受众、叙事文风、主角设定、金手指（若需要）与核心冲突。`,
     `给出 ${input.count} 个差异明显的完整方案：不同题材或不同情绪曲线，不要高度同质化。`,
     input.audience ? `【受众倾向】${input.audience}` : '',
+    input.styleHint ? `【风格偏好】${input.styleHint}` : '',
     input.genre ? `【题材倾向】${input.genre}` : '',
     input.lengthHint ? `【篇幅】${input.lengthHint}${input.workType === 'short' ? ' 字' : ' 章'}` : '',
     '不要向用户提问，不要解释你的选择，不要输出方案以外的内容。',

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS chapters (
   search_terms TEXT NOT NULL DEFAULT '[]',
   /** 该章最后一次去AI味完成的时间戳；0 表示没做过 */
   deai_done_at INTEGER NOT NULL DEFAULT 0,
+  /** 该章最后一次审校完成的时间戳；0 表示还没审成功过（待审校） */
+  review_done_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(book_id, chapter_no)
