@@ -112,7 +112,7 @@ export default function OutlineTab({ book, onChanged }: { book: Book; onChanged:
           <div className="space-y-3">
             <div className="panel p-4">
               <div className="section-title mb-2">故事总览</div>
-              <pre className="whitespace-pre-wrap font-sans text-[12.5px] leading-relaxed text-fg/55">{node.goal}</pre>
+              <pre className="select-text whitespace-pre-wrap font-sans text-[12.5px] leading-relaxed text-fg/55">{node.goal}</pre>
             </div>
             <div className="space-y-1.5">
               {node.beats.map((b, i) => {
@@ -194,7 +194,7 @@ export default function OutlineTab({ book, onChanged }: { book: Book; onChanged:
                 </button>
                 {open && (
                   <div className="border-t border-line/5 px-4 py-3">
-                    <pre className="whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-fg/50">{v.goal}</pre>
+                    <pre className="select-text whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-fg/50">{v.goal}</pre>
                     {inVol.length > 0 && (
                       <div className="mt-3 space-y-1">
                         {inVol.slice(0, showChapters === false && inVol.length > 8 ? 8 : undefined).map((c) => (

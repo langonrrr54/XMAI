@@ -531,13 +531,13 @@ export default function ChapterEditor(): React.ReactNode {
         <div className="grid gap-3 md:grid-cols-2">
           <div>
             <div className="mb-1.5 text-[12px] text-fg/70">原文</div>
-            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-line/8 bg-fg/[0.02] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/85">
+            <div className="select-text max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-line/8 bg-fg/[0.02] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/85">
               {content}
             </div>
           </div>
           <div>
             <div className="mb-1.5 text-[12px] text-accent">改写后</div>
-            <div className="max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-accent/25 bg-accent/[0.04] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/90">
+            <div className="select-text max-h-[46vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-accent/25 bg-accent/[0.04] p-4 font-serif-cn text-[15px] leading-[1.9] text-fg/90">
               {deAiText}
             </div>
           </div>

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, Menu, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { backupDaily, closeDatabase, initDatabase } from './db/database'
@@ -24,6 +24,33 @@ function appIconPath(): string {
   }
   return ''
 }
+/**
+ * 右键菜单。Electron 默认没有右键菜单，这里按点击位置给出对应的编辑项：
+ * 输入框里可以剪切、粘贴；普通文字只能复制。每一项按当前状态决定是否可用。
+ */
+function attachContextMenu(win: BrowserWindow): void {
+  win.webContents.on('context-menu', async (_event, params) => {
+    const editable = params.isEditable
+    const hasSelection = params.selectionText.trim().length > 0
+    // 新版 Electron 的 readText 是异步的：弹菜单之前先拿到剪贴板内容，再决定「粘贴」是否可用
+    const canPaste = editable && (await clipboard.readText()).length > 0
+    if (win.isDestroyed()) return
+    const template: Electron.MenuItemConstructorOptions[] = []
+
+    if (editable) {
+      template.push({ label: '剪切', role: 'cut', enabled: hasSelection })
+    }
+    template.push({ label: '复制', role: 'copy', enabled: hasSelection })
+    if (editable) {
+      template.push({ label: '粘贴', role: 'paste', enabled: canPaste })
+    }
+    template.push({ type: 'separator' })
+    template.push({ label: '全选', role: 'selectAll' })
+
+    Menu.buildFromTemplate(template).popup({ window: win })
+  })
+}
+
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1480,
@@ -45,6 +72,7 @@ function createWindow(): BrowserWindow {
   })
 
   win.once('ready-to-show', () => win.show())
+  attachContextMenu(win)
 
   // 开发期自检：XM_SMOKE=1 时截图并记录渲染进程报错，然后退出
   if (process.env.XM_SMOKE) {

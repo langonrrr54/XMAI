@@ -355,9 +355,9 @@ export default function NewBookWizard({
                   </span>
                 )}
               </div>
-              <p className="mt-2 text-[12.5px] leading-relaxed text-fg/60">{o.synopsis}</p>
+              <p className="select-text mt-2 text-[12.5px] leading-relaxed text-fg/60">{o.synopsis}</p>
               {isShort && o.structure && (
-                <p className="mt-2 rounded-lg bg-fg/[0.04] px-2.5 py-2 text-[11.5px] leading-relaxed text-fg/45">
+                <p className="select-text mt-2 rounded-lg bg-fg/[0.04] px-2.5 py-2 text-[11.5px] leading-relaxed text-fg/45">
                   结构：{o.structure}
                 </p>
               )}

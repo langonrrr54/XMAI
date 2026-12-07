@@ -163,7 +163,7 @@ export default function MemoryTab({
                     <span className="truncate">{h.title}</span>
                     <span className="ml-auto shrink-0 text-[10px] text-fg/25">{h.score.toFixed(3)}</span>
                   </div>
-                  <p className="mt-1 line-clamp-3 text-[11.5px] leading-relaxed text-fg/40">{h.text}</p>
+                  <p className="select-text mt-1 line-clamp-3 text-[11.5px] leading-relaxed text-fg/40">{h.text}</p>
                   <div className="mt-1 text-[9.5px] text-fg/20">{h.sources.join(' · ')}</div>
                 </div>
               ))
@@ -263,7 +263,7 @@ export default function MemoryTab({
                   <span>第 {v.volumeNo} 卷</span>
                   <span className="text-[10px] text-fg/20">{fmtTime(v.updatedAt)}</span>
                 </div>
-                <p className="whitespace-pre-wrap text-[11.5px] leading-relaxed text-fg/40">{v.content}</p>
+                <p className="select-text whitespace-pre-wrap text-[11.5px] leading-relaxed text-fg/40">{v.content}</p>
               </div>
             ))}
           </div>

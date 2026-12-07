@@ -163,7 +163,7 @@ export default function BibleTab({ book, onChanged }: { book: Book; onChanged: (
                     )}
                     {e.importance >= 5 && <span className="text-[10px] text-danger">核心</span>}
                   </div>
-                  <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg/50">{e.content}</p>
+                  <p className="select-text mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg/50">{e.content}</p>
                   {Object.keys(e.state || {}).length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1">
                       {Object.entries(e.state).map(([k, v]) => (
