@@ -77,6 +77,42 @@ test('persisting a digest merges state and keeps the existing profile', async (t
   assert.equal(R.foreshadowRepo.open('bk').map((f) => f.name).join(), '黑衣人的身份')
 })
 
+test('a foreshadowing registered under a name that already exists is not duplicated', async (t) => {
+  const { R, M } = await setup(t)
+  const book = R.bookRepo.create({ id: 'bk', title: '万仙冢', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 300, wordsPerChapter: 2000, status: 'writing' })
+  const digest = (planted) => ({ summary: '摘要', keyEvents: [], stateUpdates: [], facts: [], foreshadowPlanted: planted, foreshadowResolved: [], nextHook: '', searchTerms: [] })
+  const add = async (no, planted) => {
+    const ch = R.chapterRepo.upsert({ bookId: 'bk', chapterNo: no, volumeNo: 1, title: `第${no}章`, outline: '', content: '正文', status: 'drafted', summary: '', keyEvents: [], searchTerms: [] })
+    await M.persistDigest(book, ch.id, no, digest(planted))
+  }
+
+  await add(1, ['无字碑下埋的是谁', '半块玉牌的另一半'])
+  await add(2, ['半块玉牌的另一半', '周老鬼断指'])
+  await add(3, ['半块玉牌的另一半'])
+
+  const open = R.foreshadowRepo.open('bk')
+  assert.deepEqual(open.map((f) => f.name).sort(), ['周老鬼断指', '半块玉牌的另一半', '无字碑下埋的是谁'].sort(), 'each distinct name is stored exactly once')
+  assert.equal(open.find((f) => f.name === '半块玉牌的另一半').plantedChapterNo, 1, 'the first chapter that planted it is kept')
+  assert.equal(open.find((f) => f.name === '半块玉牌的另一半').note, '第1章埋下', 'the original note is kept')
+
+  // A resolved foreshadowing that the text mentions again must not flip back to open.
+  R.foreshadowRepo.resolve('bk', '周老鬼断指')
+  await add(4, ['周老鬼断指'])
+  assert.equal(R.foreshadowRepo.list('bk').find((f) => f.name === '周老鬼断指').status, 'resolved', 'a resolved foreshadowing stays resolved')
+})
+
+test('the summary prompt shows the existing foreshadowing so the model reuses those names', async (t) => {
+  const P = await load('src/main/llm/prompts.ts')
+  const withList = P.summaryUserPrompt(4, '第四章', '正文内容', ['半块玉牌的另一半', '周老鬼断指'])
+  assert.ok(withList.includes('【本书已有的未回收伏笔】'))
+  assert.ok(withList.includes('- 半块玉牌的另一半'))
+  assert.ok(withList.includes('- 周老鬼断指'))
+  assert.ok(withList.includes('不要用新的名字再登记一次'))
+  assert.ok(withList.includes('【第 4 章 第四章】') && withList.includes('正文内容'))
+  const withoutList = P.summaryUserPrompt(4, '第四章', '正文内容')
+  assert.ok(!withoutList.includes('未回收伏笔'), 'the list section is omitted when there is nothing to list')
+})
+
 test('settings that are already injected are not repeated by the long-range search', async (t) => {
   const { R, buildChapterContext } = await setup(t)
   const book = R.bookRepo.create({ id: 'bk', title: '虎符', workType: 'novel', genre: '都市', synopsis: '', tags: [], targetChapters: 20, wordsPerChapter: 1000, status: 'writing' })

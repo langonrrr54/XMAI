@@ -164,6 +164,7 @@ export const bookRepo = {
     runRaw('UPDATE books SET updated_at=? WHERE id=?', [now(), id])
   },
   remove(id: string): void {
+    // deai_backups 存的是章节原稿，删书时一并清掉，否则已删除的内容会一直留在书库里
     for (const table of [
       'chapters',
       'bible_entries',
@@ -172,10 +173,12 @@ export const bookRepo = {
       'volume_summaries',
       'embeddings',
       'memories',
-      'publish_jobs'
+      'publish_jobs',
+      'deai_backups'
     ]) {
       runRaw(`DELETE FROM ${table} WHERE book_id = ?`, [id])
     }
+    settingsRepo.removeByPrefix(`index_fp:${id}`)
     runRaw('DELETE FROM books WHERE id = ?', [id])
   }
 }
@@ -394,6 +397,11 @@ export const deaiRepo = {
       [chapterId]
     )
     return r ? { content: r.content, createdAt: r.created_at } : null
+  },
+
+  /** 章节被删除时，它的原稿备份也一并删除 */
+  removeBackup(chapterId: string): void {
+    runRaw('DELETE FROM deai_backups WHERE chapter_id=?', [chapterId])
   },
 
   /** 该章是否已处理过 */
@@ -652,14 +660,17 @@ export const foreshadowRepo = {
       ? getRaw<FsRow>('SELECT * FROM foreshadowing WHERE id=?', [input.id])
       : getRaw<FsRow>('SELECT * FROM foreshadowing WHERE book_id=? AND name=? LIMIT 1', [input.bookId, input.name])
     if (existed) {
+      // 同一条伏笔被再次登记时：保留最早的埋设章节和原有说明，不要用后来的章节覆盖；
+      // 已经回收或放弃的伏笔，也不因为被再次提到就重新变成"未回收"
+      const firstPlanted = Math.min(input.plantedChapterNo ?? existed.planted_chapter_no, existed.planted_chapter_no || Infinity)
       runRaw(
         'UPDATE foreshadowing SET name=?, note=?, planted_chapter_no=?, resolve_by_chapter_no=?, status=?, kind=?, updated_at=? WHERE id=?',
         [
           input.name,
-          input.note ?? existed.note,
-          input.plantedChapterNo ?? existed.planted_chapter_no,
+          existed.note || input.note || '',
+          firstPlanted,
           input.resolveByChapterNo ?? existed.resolve_by_chapter_no,
-          input.status ?? existed.status,
+          existed.status === 'open' ? input.status || existed.status : existed.status,
           input.kind || existed.kind || '',
           now(),
           existed.id
@@ -1112,5 +1123,9 @@ export const settingsRepo = {
       key,
       JSON.stringify(value)
     ])
+  },
+  /** 删掉所有以某前缀开头的设置项，例如某本书的索引指纹 */
+  removeByPrefix(prefix: string): void {
+    runRaw('DELETE FROM settings WHERE key LIKE ? ESCAPE ?', [prefix.replace(/[\\%_]/g, (c) => `\\${c}`) + '%', '\\'])
   }
 }

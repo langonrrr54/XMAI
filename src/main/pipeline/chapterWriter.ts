@@ -5,7 +5,7 @@ import type { Book, Chapter, ConsistencyIssue } from '@shared/types'
 import { chatStream, LlmError } from '../llm/client'
 import * as P from '../llm/prompts'
 import { loadSettings } from '../settings'
-import { bookRepo, chapterRepo, memoryRepo, outlineRepo } from '../db/repo'
+import { bookRepo, chapterRepo, foreshadowRepo, memoryRepo, outlineRepo } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
 import { checkConsistency, fixChapter, issuesToFix, persistDigest, summarizeChapter } from '../memory/memoryService'
 import { generateChapterOutlines, generateShortStructure, volumeOfChapter } from './bookForge'
@@ -180,7 +180,13 @@ async function reviewAndPersist(
   const chapterNo = chapter.chapterNo
 
   opts.onPhase?.('memory', book.workType === 'short' ? '生成故事摘要与状态更新' : '生成本章摘要与状态更新')
-  const digest = await summarizeChapter(chapterNo, chapter.title, chapter.content)
+  // 把已有的未回收伏笔告诉摘要模型：它会沿用已有的名字，不会把同一件事换个说法再登记一遍
+  const digest = await summarizeChapter(
+    chapterNo,
+    chapter.title,
+    chapter.content,
+    foreshadowRepo.open(book.id).map((f) => f.name)
+  )
   await persistDigest(book, chapterId, chapterNo, digest)
   chapter = chapterRepo.get(chapterId)!
 

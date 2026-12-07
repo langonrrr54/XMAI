@@ -42,6 +42,8 @@ export default function ChapterEditor(): React.ReactNode {
   const [deAiOpen, setDeAiOpen] = useState(false)
   const [deAiText, setDeAiText] = useState('')
   const [deAiMeta, setDeAiMeta] = useState<{ before: number; after: number; changed: boolean } | null>(null)
+  /** 改写稿是基于哪一版正文做的：正文之后又改过，这份改写稿就不能再采纳 */
+  const deAiBaseRef = useRef('')
   const [issues, setIssues] = useState<ConsistencyIssue[]>([])
   const [showIssues, setShowIssues] = useState(false)
   const [publishOpen, setPublishOpen] = useState(false)
@@ -152,13 +154,34 @@ export default function ChapterEditor(): React.ReactNode {
 
   const words = useMemo(() => content.replace(/\s+/g, '').length, [content])
 
+  /**
+   * 重写、修稿、去AI味这类操作要等模型跑一会儿。等待期间用户可能继续编辑正文，
+   * 完成后如果直接用模型的结果覆盖编辑器，这几分钟的修改就丢了。
+   * 这里在开始前记下编辑器当时的版本，完成后版本没变才覆盖。
+   */
+  const editVersion = useRef(0)
+  useEffect(() => {
+    editVersion.current++
+  }, [title, content, outline])
+  /** 返回一个函数：调用时判断用户在等待期间是否编辑过 */
+  const guardEdits = (): (() => boolean) => {
+    const started = editVersion.current
+    return () => editVersion.current === started
+  }
+
   const doRewrite = async (): Promise<void> => {
     if (!chapter) return
     const tip = isShort ? '重写整篇短故事？当前全文会被覆盖。' : `重新生成第 ${chapter.chapterNo} 章？当前正文会被覆盖。`
     if (!window.confirm(tip)) return
+    if (!(await flush())) return
     setBusy('rewrite')
+    const unchanged = guardEdits()
     try {
       const res = await window.api.chapters.rewrite(chapter.bookId, chapter.chapterNo)
+      if (!unchanged()) {
+        toast('info', '重写期间你修改了正文，编辑器保留了你的修改。重写结果已保存，可点「阅读」查看')
+        return
+      }
       setChapter(res.chapter)
       setTitle(res.chapter.title)
       setContent(res.chapter.content)
@@ -198,9 +221,15 @@ export default function ChapterEditor(): React.ReactNode {
         ? '将按审校结果自动修改正文（严重 + 中等），原文会被替换。继续？'
         : '将只按审校结果修改严重问题，原文会被替换。继续？'
     if (!window.confirm(tip)) return
+    if (!(await flush())) return
     setBusy('fix')
+    const unchanged = guardEdits()
     try {
       const res = await window.api.chapters.reviewFix(chapter.id, level)
+      if (!unchanged()) {
+        toast('info', '修稿期间你修改了正文，编辑器保留了你的修改。修稿结果已保存，可点「阅读」查看')
+        return
+      }
       if (res.chapter) {
         setChapter(res.chapter)
         setTitle(res.chapter.title)
@@ -246,6 +275,8 @@ export default function ChapterEditor(): React.ReactNode {
           after: payload.afterLength,
           changed: payload.changed
         })
+        // 切页回来时正文可能已被重新加载；用当前编辑器里的正文作为基准
+        deAiBaseRef.current = snapshot.current.content
         setDeAiOpen(true)
       }
     }
@@ -269,10 +300,17 @@ export default function ChapterEditor(): React.ReactNode {
     if (!chapter) return
     if (!(await flush())) return
     setBusy('deai')
+    // 改写稿基于此刻已保存的正文；等待期间如果用户继续编辑，改写稿就不能再采纳
+    const baseAtStart = snapshot.current.content
     try {
       const res = await window.api.chapters.deAi(chapter.id)
+      if (snapshot.current.content !== baseAtStart) {
+        toast('info', '生成改写稿期间你修改了正文，这份改写稿已不适用，请重新点「去AI味」')
+        return
+      }
       setDeAiText(res.text)
       setDeAiMeta({ before: res.beforeLength, after: res.afterLength, changed: res.changed })
+      deAiBaseRef.current = baseAtStart
       setDeAiOpen(true)
       if (!res.changed) toast('info', '模型返回内容异常，已保留原文供你对比')
     } catch (err) {
@@ -284,6 +322,12 @@ export default function ChapterEditor(): React.ReactNode {
 
   const adoptDeAi = async (): Promise<void> => {
     if (!chapter || !deAiText || !deAiMeta?.changed || busy) return
+    // 改写稿是基于点「去AI味」那一刻的正文做的。如果之后正文又改过，采纳会把新的修改盖掉
+    if (deAiBaseRef.current !== content) {
+      toast('info', '生成改写稿之后正文又有改动，这次改写稿已不适用。请基于最新正文重新点「去AI味」')
+      setDeAiOpen(false)
+      return
+    }
     setBusy('deai')
     try {
       // 走专用接口：备份原稿 + 打「已去AI味」标记 + 重建记忆，一步完成

@@ -16,6 +16,9 @@ const MAX_TASKS = 60
 
 class TaskCenter extends EventEmitter {
   private tasks = new Map<string, AppTask>()
+  // 任务创建的先后顺序。同一毫秒内创建的任务时间戳相同，不能靠时间戳判断新旧
+  private sequence = new Map<string, number>()
+  private counter = 0
 
   list(): AppTask[] {
     const now = Date.now()
@@ -25,6 +28,7 @@ class TaskCenter extends EventEmitter {
       if (t.status === 'done' || t.status === 'error') {
         if (now - (t.finishedAt || t.updatedAt) > KEEP_DONE_MS) {
           this.tasks.delete(t.id)
+          this.sequence.delete(t.id)
           continue
         }
       }
@@ -62,6 +66,7 @@ class TaskCenter extends EventEmitter {
       updatedAt: now
     }
     this.tasks.set(task.id, task)
+    this.sequence.set(task.id, ++this.counter)
     this.prune()
     this.push(task)
     return task
@@ -123,14 +128,21 @@ class TaskCenter extends EventEmitter {
   /** 清掉某章节的已结束任务（重新开始时用） */
   clearFinished(kind: TaskKind, refId: string): void {
     for (const [id, t] of this.tasks) {
-      if (t.kind === kind && t.refId === refId && t.status !== 'running') this.tasks.delete(id)
+      if (t.kind === kind && t.refId === refId && t.status !== 'running') {
+        this.tasks.delete(id)
+        this.sequence.delete(id)
+      }
     }
   }
 
   private prune(): void {
-    const list = this.list()
-    if (list.length <= MAX_TASKS) return
-    for (const t of list.slice(MAX_TASKS)) this.tasks.delete(t.id)
+    // list() 只返回最近 30 分钟内、最多 MAX_TASKS 条的任务，这里要看全部任务才能知道哪些超出了上限
+    if (this.tasks.size <= MAX_TASKS) return
+    const all = Array.from(this.tasks.values()).sort((a, b) => (this.sequence.get(b.id) || 0) - (this.sequence.get(a.id) || 0))
+    for (const t of all.slice(MAX_TASKS)) {
+      this.tasks.delete(t.id)
+      this.sequence.delete(t.id)
+    }
   }
 
   private push(t: AppTask): void {
@@ -148,9 +160,12 @@ export async function runTask<T>(
   const task = taskCenter.start(input)
   try {
     const { result, message } = await fn(task)
+    // 任务中途被用户取消后，函数会正常返回；这时保持「已取消」，不要改回「已完成」
+    if (taskCenter.get(task.id)?.status === 'cancelled') return result
     taskCenter.done(task.id, result, message)
     return result
   } catch (err) {
+    if (taskCenter.get(task.id)?.status === 'cancelled') return undefined as T
     taskCenter.fail(task.id, (err as Error)?.message || String(err))
     throw err
   }

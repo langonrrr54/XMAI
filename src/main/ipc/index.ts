@@ -279,6 +279,20 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
   }
 }
 
+/** 把界面传来的数字限制在合理范围内。
+ *  不是数字、0 或负数（输入框被清空）时取默认值；正数超出范围时拉回到最近的边界，
+ *  因为用户想要"很长"或"很短"，不应被改回默认长度。 */
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Math.round(Number(value))
+  if (!Number.isFinite(n) || n <= 0) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+/** 长篇的目标章节数与单章字数的合理范围 */
+const NOVEL_TARGET_CHAPTERS = { min: 10, max: 20000, fallback: 500 }
+const NOVEL_WORDS_PER_CHAPTER = { min: 500, max: 20000, fallback: 2000 }
+const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
+
   handle('books:create', async (input) => {
     const data = input as BookCreateInput
     const workType = data.workType === 'short' ? 'short' : 'novel'
@@ -290,8 +304,11 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
       genre: concept.genre,
       concept,
       workType,
-      targetChapters: workType === 'short' ? 1 : data.targetChapters,
-      wordsPerChapter: data.wordsPerChapter,
+      targetChapters: workType === 'short' ? 1 : clampNumber(data.targetChapters, NOVEL_TARGET_CHAPTERS.fallback, NOVEL_TARGET_CHAPTERS.min, NOVEL_TARGET_CHAPTERS.max),
+      wordsPerChapter:
+        workType === 'short'
+          ? clampNumber(data.wordsPerChapter, SHORT_WORDS.fallback, SHORT_WORDS.min, SHORT_WORDS.max)
+          : clampNumber(data.wordsPerChapter, NOVEL_WORDS_PER_CHAPTER.fallback, NOVEL_WORDS_PER_CHAPTER.min, NOVEL_WORDS_PER_CHAPTER.max),
       styleProfile: data.styleProfile || null,
       status: 'planning'
     })
@@ -342,9 +359,10 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
     }
     const final = bookRepo.get(book.id)!
     broadcast('pipeline:event', {
-      type: 'done',
+      type: warning ? 'error' : 'done',
       bookId: book.id,
-      message: '初始化完成',
+      // 设定或大纲没搭完时如实说明，不要报"初始化完成"
+      message: warning ? `作品已创建，但${warning}` : '初始化完成',
       progress: { current: 4, total: 4 }
     } satisfies PipelineEvent)
     return { book: final, warning }
@@ -367,8 +385,11 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
       synopsis: data.synopsis || '',
       tags: data.tags || [],
       workType,
-      targetChapters: workType === 'short' ? 1 : data.targetChapters || 500,
-      wordsPerChapter: data.wordsPerChapter || (workType === 'short' ? 5000 : 2200),
+      targetChapters: workType === 'short' ? 1 : clampNumber(data.targetChapters, NOVEL_TARGET_CHAPTERS.fallback, NOVEL_TARGET_CHAPTERS.min, NOVEL_TARGET_CHAPTERS.max),
+      wordsPerChapter:
+        workType === 'short'
+          ? clampNumber(data.wordsPerChapter, SHORT_WORDS.fallback, SHORT_WORDS.min, SHORT_WORDS.max)
+          : clampNumber(data.wordsPerChapter, NOVEL_WORDS_PER_CHAPTER.fallback, NOVEL_WORDS_PER_CHAPTER.min, NOVEL_WORDS_PER_CHAPTER.max),
       status: 'writing'
     })
     try {
@@ -380,7 +401,25 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
   })
 
   handle('books:update', (id, patch) => {
-    bookRepo.update(String(id), patch as Partial<Book>)
+    const p = { ...(patch as Partial<Book>) }
+    // 用户在编辑框里清空或填了不合理数字时，保留原来的值，不把 0 或负数写进书库
+    const current = bookRepo.get(String(id))
+    if (!current) throw new Error('书籍不存在')
+    if (p.targetChapters !== undefined) {
+      const n = clampNumber(p.targetChapters, current.targetChapters, NOVEL_TARGET_CHAPTERS.min, NOVEL_TARGET_CHAPTERS.max)
+      p.targetChapters = current.workType === 'short' ? 1 : n
+    }
+    if (p.wordsPerChapter !== undefined) {
+      p.wordsPerChapter =
+        current.workType === 'short'
+          ? clampNumber(p.wordsPerChapter, current.wordsPerChapter, SHORT_WORDS.min, SHORT_WORDS.max)
+          : clampNumber(p.wordsPerChapter, current.wordsPerChapter, NOVEL_WORDS_PER_CHAPTER.min, NOVEL_WORDS_PER_CHAPTER.max)
+    }
+    // 这两项由软件维护，不允许通过编辑接口改写
+    delete p.id
+    delete p.workType
+    delete p.createdAt
+    bookRepo.update(String(id), p)
     return bookRepo.get(String(id))
   })
   handle('books:remove', (id) => bookRepo.remove(String(id)))
@@ -425,6 +464,10 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
     const p = patch as Partial<Chapter>
     const chapter = chapterRepo.get(String(id))
     if (!chapter) throw new Error('章节不存在，无法保存')
+    // AI 正在生成这一章：此时保存的内容会在生成完成时被覆盖，直接拒绝并说明原因
+    if (p.content !== undefined && writingRunner.isWritingChapter(chapter.bookId, chapter.chapterNo)) {
+      throw new Error('AI 正在写这一章，现在保存会被覆盖。请等它写完再修改，或先停止写作')
+    }
     if (p.content !== undefined && p.status === undefined) {
       p.status = chapter.status === 'published' || chapter.status === 'reviewed' ? chapter.status : 'drafted'
     }
@@ -438,6 +481,8 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
     if (chapter) {
       // 正文删了，摘要向量也要删，否则长程检索会命中已删除的章节
       embeddingRepo.deleteByRef(chapter.bookId, 'summary', chapterId)
+      // 这一章的原稿备份也一并删掉，避免以后新建同名章节时回滚出旧内容
+      deaiRepo.removeBackup(chapterId)
       bookRepo.touch(chapter.bookId)
     }
     chapterRepo.remove(chapterId)
@@ -663,6 +708,8 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
         const errors: { chapterNo: number; error: string }[] = []
 
         for (let i = 0; i < targets.length; i++) {
+          // 用户在任务栏点了取消：立刻停下，不再改写后面的章节
+          if (taskCenter.get(task.id)?.status === 'cancelled') break
           const target = targets[i]
           const chapter = chapterRepo.get(target.id)
           if (!chapter || !chapter.content.trim()) {
@@ -697,6 +744,13 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
             })
             deaiRepo.mark(book.id, chapter.id)
             processed++
+            // 正文变了，摘要、检索词和人物状态要按新正文重建，否则后续写作用的是旧正文的记忆
+            try {
+              const digest = await summarizeChapter(chapter.chapterNo, chapter.title, result.text)
+              await persistDigest(book, chapter.id, chapter.chapterNo, digest)
+            } catch (memErr) {
+              console.warn('[ipc] 批量去AI味后重建记忆失败', chapter.chapterNo, memErr)
+            }
           } catch (err) {
             failed++
             errors.push({ chapterNo: target.chapterNo, error: (err as Error).message })
@@ -706,10 +760,13 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
           await new Promise((r) => setTimeout(r, 600))
         }
 
+        const cancelled = taskCenter.get(task.id)?.status === 'cancelled'
         bookRepo.touch(book.id)
         return {
-          result: { processed, failed, skipped: 0, errors },
-          message: `完成 ${processed} 章${failed ? `，失败 ${failed} 章` : ''}`
+          result: { processed, failed, skipped: cancelled ? targets.length - processed - failed : 0, errors, cancelled },
+          message: cancelled
+            ? `已取消：完成 ${processed} 章${failed ? `，失败 ${failed} 章` : ''}`
+            : `完成 ${processed} 章${failed ? `，失败 ${failed} 章` : ''}`
         }
       }
     )
@@ -1240,8 +1297,8 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
   /* ---------------- misc ---------------- */
   handle('misc:copy', (text) => clipboard.writeText(String(text)))
   handle('misc:persist', () => {
-    persistNow()
-    return true
+    // 如实返回落盘结果：失败时返回 false，不假报成功
+    return persistNow()
   })
   handle('misc:wordCount', (text) => countWords(String(text)))
   handle('misc:openCover', async (bookId) => {

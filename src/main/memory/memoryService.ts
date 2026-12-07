@@ -48,13 +48,19 @@ function fallbackTerms(content: string): string[] {
     .map(([w]) => w)
 }
 
-/** 生成章节摘要（失败时退化为截断正文，保证流程可继续） */
-export async function summarizeChapter(chapterNo: number, title: string, content: string): Promise<ChapterDigest> {
+/** 生成章节摘要（失败时退化为截断正文，保证流程可继续）。
+ *  传入 openForeshadowing（本书已有的未回收伏笔）时，模型会沿用已有的名字，不会把同一件事再登记一遍。 */
+export async function summarizeChapter(
+  chapterNo: number,
+  title: string,
+  content: string,
+  openForeshadowing: string[] = []
+): Promise<ChapterDigest> {
   const settings = loadSettings().model
   try {
     const res = await chat(settings, [
       { role: 'system', content: P.summarySystem() },
-      { role: 'user', content: P.summaryUserPrompt(chapterNo, title, content) }
+      { role: 'user', content: P.summaryUserPrompt(chapterNo, title, content, openForeshadowing) }
     ], { purpose: 'summarizer', temperature: 0.2, maxTokens: 2000, json: true })
     const data = extractJson<ChapterDigest>(res.content)
     return {
@@ -118,6 +124,7 @@ export async function persistDigest(book: Book, chapterId: string, chapterNo: nu
 
   for (const name of digest.foreshadowPlanted) {
     if (name.trim()) {
+      // upsert 按名字去重：同名伏笔只保留一条
       foreshadowRepo.upsert({
         bookId: book.id,
         name: name.trim(),

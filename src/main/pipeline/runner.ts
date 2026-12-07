@@ -70,6 +70,11 @@ export class WritingRunner extends EventEmitter {
     return this.running
   }
 
+  /** 某一章此刻是否正在由 AI 生成。返回 true 时，手动保存这一章会被 AI 的结果覆盖。 */
+  isWritingChapter(bookId: string, chapterNo: number): boolean {
+    return this.running && this.status.bookId === bookId && this.status.current === chapterNo
+  }
+
   emitEvent(type: PipelineEvent['type'], message: string, extra: Record<string, unknown> = {}): void {
     const event: PipelineEvent = {
       type,
@@ -265,8 +270,10 @@ export class WritingRunner extends EventEmitter {
       this.ctrl = null
       persistNow()
       this.stopping = false
+      // 只清除"这一轮"的运行标记：100 毫秒内如果已经开始写下一章，不要动新一轮的状态
+      const finishedStatus = this.status
       setTimeout(() => {
-        if (!this.running) this.status.running = false
+        if (this.status === finishedStatus) finishedStatus.running = false
       }, 100)
     }
   }
@@ -467,8 +474,10 @@ export class WritingRunner extends EventEmitter {
       this.running = false
       this.ctrl = null
       persistNow()
+      // 只清除"这一轮"的运行标记：100 毫秒内如果已经开始写下一章，不要动新一轮的状态
+      const finishedStatus = this.status
       setTimeout(() => {
-        if (!this.running) this.status.running = false
+        if (this.status === finishedStatus) finishedStatus.running = false
       }, 100)
       this.stopping = false
     }

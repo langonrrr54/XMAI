@@ -510,7 +510,11 @@ export function summarySystem(): string {
     '- keyEvents：3~8 条，每条 15~40 字，必须包含人物名与结果；',
     '- stateUpdates：本章发生变化的角色/物品/势力状态（等级、位置、生死、关系、持有物），没有则为空数组；',
     '- facts：本章新确立的、未来不能违背的事实；',
-    '- foreshadowPlanted / foreshadowResolved：伏笔名，没有则为空数组；',
+    '- foreshadowPlanted / foreshadowResolved：伏笔名，没有则为空数组。',
+    '  伏笔的判定标准（三条满足其一才算）：后面必须解释，否则读者会问"为什么会这样"；关系到主线、核心人物或重大反转；不回收会被读者当成漏洞。',
+    '  只是一个细节、一件道具、一句台词、一个还没结束的动作，都不算伏笔。不要把正文里每件没解释的小事都登记成伏笔。',
+    '  大多数章节没有新伏笔，此时输出空数组。一章最多登记 1 条。',
+    '  如果本章的内容是开书时已规划的伏笔的延续，不要用新的名字再登记一次。',
     '- nextHook：本章结尾留下的悬念，一句话。',
     '- searchTerms：6~12 个检索关键词，用于未来跨章节检索本章。要求：',
     '  · 包含本章出现的所有人名、地名、物品名、势力名、能力名；',
@@ -655,8 +659,16 @@ export function chapterOutlinePrompt(input: {
     .join('\n\n')
 }
 
-export function summaryUserPrompt(chapterNo: number, title: string, content: string): string {
-  return [`【第 ${chapterNo} 章 ${title}】`, content].join('\n')
+export function summaryUserPrompt(chapterNo: number, title: string, content: string, openForeshadowing: string[] = []): string {
+  return [
+    openForeshadowing.length
+      ? `【本书已有的未回收伏笔】\n${openForeshadowing.map((n) => `- ${n}`).join('\n')}\n本章内容如果是其中某一条的延续，不要用新的名字再登记一次；确实出现了全新的伏笔才登记。`
+      : '',
+    `【第 ${chapterNo} 章 ${title}】`,
+    content
+  ]
+    .filter(Boolean)
+    .join('\n\n')
 }
 
 export function coverPromptUser(book: Book): string {
