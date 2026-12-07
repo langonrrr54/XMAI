@@ -216,6 +216,17 @@ function migrate(): void {
     }
   }
 
+  // v9：供应商的接口协议 + 模型列表缓存
+  if (current < 9) {
+    const cols = allRaw<{ name: string }>('PRAGMA table_info(providers)')
+    if (!cols.some((c) => c.name === 'api_format')) {
+      execRaw("ALTER TABLE providers ADD COLUMN api_format TEXT NOT NULL DEFAULT 'openai'")
+    }
+    if (!cols.some((c) => c.name === 'fetched_models')) {
+      execRaw("ALTER TABLE providers ADD COLUMN fetched_models TEXT NOT NULL DEFAULT '[]'")
+    }
+  }
+
   runRaw('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
     'schema_version',
     String(SCHEMA_VERSION)

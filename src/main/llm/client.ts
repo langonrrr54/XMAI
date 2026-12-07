@@ -47,13 +47,58 @@ export function normalizeBaseUrl(raw: string): string {
 }
 
 /**
- * 输出上限保护：请求值不能超过供应商配置的上限。
- * 很多 OpenAI 兼容服务把单次输出卡在 4096，超了会直接 400。
+ * 单次输出上限。配置为 0 表示"自动"：不设上限，模型支持多少就用多少。
+ * 配置了正数时仍按它截断——很多 OpenAI 兼容服务把单次输出卡在 4096，超了会直接 400。
  */
-function clampMaxTokens(requested: number | undefined, configured: number | undefined): number {
-  const cap = Math.max(512, Number(configured) || 4096)
+function resolveMaxTokens(requested: number | undefined, configured: number | undefined): number | undefined {
+  const cap = Number(configured) || 0
+  if (cap <= 0) return Math.max(256, Number(requested) || 4096)
   const want = Number(requested) || cap
   return Math.max(256, Math.min(want, cap))
+}
+
+/** Anthropic 原生接口的地址与请求头（与 OpenAI 兼容接口不同） */
+function anthropicHeaders(settings: ModelSettings): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    'x-api-key': settings.apiKey,
+    'anthropic-version': '2023-06-01',
+    ...parseExtra(settings.extraHeaders)
+  }
+}
+
+/** Anthropic 的地址不带 /v1 后缀语义：接口是 {base}/v1/messages */
+function anthropicUrl(settings: ModelSettings, endpoint: string): string {
+  let url = (settings.baseUrl || '').trim().replace(/\/+$/, '')
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`
+  const u = new URL(url)
+  // 用户可能填了 https://host 或 https://host/v1，统一去到根，再拼 /v1/messages
+  u.pathname = u.pathname.replace(/\/v1$/, '')
+  return `${u.toString().replace(/\/+$/, '')}/v1/${endpoint}`
+}
+
+/** OpenAI 格式的消息数组转成 Anthropic 格式：system 必须独立传 */
+function toAnthropicMessages(messages: ChatMessage[]): { system: string; messages: { role: 'user' | 'assistant'; content: string }[] } {
+  let system = ''
+  const out: { role: 'user' | 'assistant'; content: string }[] = []
+  for (const m of messages) {
+    if (m.role === 'system') {
+      system = system ? `${system}\n\n${m.content}` : m.content
+    } else {
+      out.push({ role: m.role, content: m.content })
+    }
+  }
+  if (!out.length) out.push({ role: 'user', content: system || ' ' })
+  return { system, messages: out }
+}
+
+/** 解析 Anthropic 非流式响应里的正文 */
+function anthropicText(data: unknown): string {
+  const d = data as { content?: { type: string; text?: string }[] }
+  return (d.content || [])
+    .filter((b) => b.type === 'text' && b.text)
+    .map((b) => b.text || '')
+    .join('')
 }
 
 function parseExtra(headers: string): Record<string, string> {
@@ -143,14 +188,30 @@ export async function chat(
   if (!settings.apiKey) throw new LlmError('未配置 API Key')
 
   const model = resolveModel(settings, opts.purpose as never, opts.model)
-  const body: Record<string, unknown> = {
-    model,
-    messages,
-    temperature: opts.temperature ?? settings.temperature ?? 0.85,
-    max_tokens: clampMaxTokens(opts.maxTokens, settings.maxTokens),
-    stream: false
+  const anthropic = settings.apiFormat === 'anthropic'
+  const maxTokens = resolveMaxTokens(opts.maxTokens, settings.maxTokens)
+  let url: string
+  let reqHeaders: Record<string, string>
+  let reqBody: Record<string, unknown>
+  if (anthropic) {
+    const { system, messages: msgs } = toAnthropicMessages(messages)
+    url = anthropicUrl(settings, 'messages')
+    reqHeaders = anthropicHeaders(settings)
+    reqBody = { model, system: system || undefined, messages: msgs, temperature: opts.temperature ?? settings.temperature ?? 0.85, max_tokens: maxTokens ?? 8192, stream: false }
+  } else {
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+      temperature: opts.temperature ?? settings.temperature ?? 0.85,
+      max_tokens: maxTokens ?? 4096,
+      stream: false
+    }
+    if (opts.json) body.response_format = { type: 'json_object' }
+    url = `${base}/chat/completions`
+    reqHeaders = headers(settings)
+    reqBody = body
   }
-  if (opts.json) body.response_format = { type: 'json_object' }
+  const body = reqBody
 
   const retries = opts.retries ?? 3
   let lastErr: unknown
@@ -162,9 +223,9 @@ export async function chat(
     const onAbort = () => ctrl.abort()
     opts.signal?.addEventListener('abort', onAbort)
     try {
-      const res = await fetch(`${base}/chat/completions`, {
+      const res = await fetch(url, {
         method: 'POST',
-        headers: headers(settings),
+        headers: reqHeaders,
         body: JSON.stringify(body),
         signal: ctrl.signal
       })
@@ -182,18 +243,31 @@ export async function chat(
           text.slice(0, 800)
         )
       }
-      const data = (await res.json()) as {
-        choices?: { message?: { content?: string }; finish_reason?: string }[]
-        usage?: { prompt_tokens?: number; completion_tokens?: number }
-        model?: string
+      const data = (await res.json()) as
+        | {
+            choices?: { message?: { content?: string } }[]
+            usage?: { prompt_tokens?: number; completion_tokens?: number }
+            model?: string
+          }
+        | { content?: { type: string; text?: string }[]; usage?: { input_tokens?: number; output_tokens?: number }; model?: string }
+      if (anthropic) {
+        const content = anthropicText(data)
+        if (!content) throw new LlmError('模型返回空内容', 0, JSON.stringify(data).slice(0, 500))
+        return {
+          content,
+          model: (data as { model?: string }).model || model,
+          promptTokens: (data as { usage?: { input_tokens?: number } }).usage?.input_tokens || 0,
+          completionTokens: (data as { usage?: { output_tokens?: number } }).usage?.output_tokens || 0,
+          elapsedMs: Date.now() - started
+        }
       }
-      const content = data.choices?.[0]?.message?.content || ''
+      const content = (data as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || ''
       if (!content) throw new LlmError('模型返回空内容', 0, JSON.stringify(data).slice(0, 500))
       return {
         content,
-        model: data.model || model,
-        promptTokens: data.usage?.prompt_tokens || 0,
-        completionTokens: data.usage?.completion_tokens || 0,
+        model: (data as { model?: string }).model || model,
+        promptTokens: (data as { usage?: { prompt_tokens?: number } }).usage?.prompt_tokens || 0,
+        completionTokens: (data as { usage?: { completion_tokens?: number } }).usage?.completion_tokens || 0,
         elapsedMs: Date.now() - started
       }
     } catch (err) {
@@ -228,6 +302,8 @@ export async function chatStream(
   if (!settings.apiKey) throw new LlmError('未配置 API Key')
 
   const model = resolveModel(settings, opts.purpose as never, opts.model)
+  const anthropic = settings.apiFormat === 'anthropic'
+  const maxTokens = resolveMaxTokens(opts.maxTokens, settings.maxTokens)
   const started = Date.now()
   let full = ''
   let promptTokens = 0
@@ -237,15 +313,30 @@ export async function chatStream(
   let timedOut = false
   const retries = opts.retries ?? 3
 
-  const body: Record<string, unknown> = {
-    model,
-    messages,
-    temperature: opts.temperature ?? settings.temperature ?? 0.85,
-    max_tokens: clampMaxTokens(opts.maxTokens, settings.maxTokens),
-    stream: true,
-    stream_options: { include_usage: true }
+  let url: string
+  let reqHeaders: Record<string, string>
+  const body: Record<string, unknown> = {}
+  if (anthropic) {
+    const { system, messages: msgs } = toAnthropicMessages(messages)
+    url = anthropicUrl(settings, 'messages')
+    reqHeaders = anthropicHeaders(settings)
+    body.model = model
+    if (system) body.system = system
+    body.messages = msgs
+    body.temperature = opts.temperature ?? settings.temperature ?? 0.85
+    body.max_tokens = maxTokens ?? 8192
+    body.stream = true
+  } else {
+    url = `${base}/chat/completions`
+    reqHeaders = headers(settings)
+    body.model = model
+    body.messages = messages
+    body.temperature = opts.temperature ?? settings.temperature ?? 0.85
+    body.max_tokens = maxTokens ?? 4096
+    body.stream = true
+    body.stream_options = { include_usage: true }
+    if (opts.json) body.response_format = { type: 'json_object' }
   }
-  if (opts.json) body.response_format = { type: 'json_object' }
 
   for (let attempt = 0; attempt < retries; attempt++) {
     const ctrl = new AbortController()
@@ -254,9 +345,9 @@ export async function chatStream(
     opts.signal?.addEventListener('abort', onAbort)
 
     try {
-      const res = await fetch(`${base}/chat/completions`, {
+      const res = await fetch(url, {
         method: 'POST',
-        headers: headers(settings),
+        headers: reqHeaders,
         body: JSON.stringify(body),
         signal: ctrl.signal
       })
@@ -293,21 +384,47 @@ export async function chatStream(
             if (!payload || payload === '[DONE]') continue
             try {
               const json = JSON.parse(payload) as {
+                // OpenAI 兼容格式
                 choices?: { delta?: { content?: string } }[]
-                usage?: { prompt_tokens?: number; completion_tokens?: number }
+                // Anthropic 事件格式
+                type?: string
+                delta?: { text?: string }
+                message?: { model?: string; usage?: { input_tokens?: number; output_tokens?: number } }
+                // 两种格式的用量字段名不同，这里用并集类型
+                usage?: { prompt_tokens?: number; completion_tokens?: number; input_tokens?: number; output_tokens?: number }
                 model?: string
+                error?: { message?: string }
               }
-              if (json.model) usedModel = json.model
-              const delta = json.choices?.[0]?.delta?.content
-              if (delta) {
-                full += delta
-                opts.onDelta?.(delta, full)
+              if (json.error?.message) throw new LlmError(`服务返回错误：${json.error.message}`)
+              if (anthropic) {
+                if (json.type === 'content_block_delta' && json.delta?.text) {
+                  full += json.delta.text
+                  opts.onDelta?.(json.delta.text, full)
+                }
+                if (json.type === 'message_start' && json.message) {
+                  if (json.message.model) usedModel = json.message.model
+                  if (json.message.usage) {
+                    promptTokens = json.message.usage.input_tokens || promptTokens
+                    completionTokens = json.message.usage.output_tokens || completionTokens
+                  }
+                }
+                if (json.type === 'message_delta' && json.usage) {
+                  completionTokens = json.usage.output_tokens || completionTokens
+                }
+              } else {
+                if (json.model) usedModel = json.model
+                const delta = json.choices?.[0]?.delta?.content
+                if (delta) {
+                  full += delta
+                  opts.onDelta?.(delta, full)
+                }
+                if (json.usage) {
+                  promptTokens = json.usage.prompt_tokens || promptTokens
+                  completionTokens = json.usage.completion_tokens || completionTokens
+                }
               }
-              if (json.usage) {
-                promptTokens = json.usage.prompt_tokens || promptTokens
-                completionTokens = json.usage.completion_tokens || completionTokens
-              }
-            } catch {
+            } catch (e) {
+              if (e instanceof LlmError) throw e
               /* 跳过无法解析的心跳行 */
             }
           }
@@ -353,15 +470,29 @@ export async function chatStream(
 
 /** 获取可用模型列表 */
 export async function listModels(settings: ModelSettings): Promise<string[]> {
-  const base = normalizeBaseUrl(settings.baseUrl)
-  if (!base) throw new LlmError('未配置 API 地址')
-  const res = await fetch(`${base}/models`, { headers: headers(settings) })
+  if (!settings.baseUrl) throw new LlmError('未配置 API 地址')
+  let url: string
+  let reqHeaders: Record<string, string>
+  if (settings.apiFormat === 'anthropic') {
+    url = anthropicUrl(settings, 'models')
+    reqHeaders = anthropicHeaders(settings)
+  } else {
+    url = `${normalizeBaseUrl(settings.baseUrl)}/models`
+    reqHeaders = headers(settings)
+  }
+  const res = await fetch(url, { headers: reqHeaders })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
     throw new LlmError(`获取模型列表失败 HTTP ${res.status}`, res.status, text.slice(0, 400))
   }
-  const data = (await res.json()) as { data?: { id: string }[] }
-  return (data.data || []).map((m) => m.id).sort()
+  const data = (await res.json()) as {
+    // OpenAI 兼容：{ data: [{ id }] }
+    data?: { id: string }[]
+    // Anthropic：{ data: [{ id }] }，结构与 OpenAI 一致，这里只为清晰分开写
+    models?: { id: string }[]
+  }
+  const list = data.data || data.models || []
+  return list.map((m) => m.id).filter(Boolean).sort()
 }
 
 /** Embedding；服务端不支持时返回 null 由本地兜底 */

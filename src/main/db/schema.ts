@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -167,6 +167,10 @@ CREATE TABLE IF NOT EXISTS providers (
   max_tokens INTEGER NOT NULL DEFAULT 8192,
   extra_headers TEXT NOT NULL DEFAULT '',
   preset TEXT NOT NULL DEFAULT 'custom',
+  /** 接口协议：openai 兼容（默认）或 anthropic 原生 */
+  api_format TEXT NOT NULL DEFAULT 'openai',
+  /** 上次拉取到的模型列表，JSON 数组 */
+  fetched_models TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

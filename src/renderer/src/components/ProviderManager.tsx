@@ -42,9 +42,11 @@ const emptyForm = (): ProviderInput => ({
   apiKey: '',
   models: { ...EMPTY_MODELS },
   temperature: 0.85,
-  maxTokens: 8192,
+  maxTokens: 0,
   extraHeaders: '',
-  preset: 'custom'
+  preset: 'custom',
+  apiFormat: 'openai',
+  fetchedModels: []
 })
 
 const toForm = (p: ProviderProfile): ProviderInput => ({
@@ -55,12 +57,15 @@ const toForm = (p: ProviderProfile): ProviderInput => ({
   temperature: p.temperature,
   maxTokens: p.maxTokens,
   extraHeaders: p.extraHeaders,
-  preset: p.preset
+  preset: p.preset,
+  apiFormat: p.apiFormat || 'openai',
+  fetchedModels: p.fetchedModels || []
 })
 
 const toModel = (f: ProviderInput): ModelSettings => ({
   baseUrl: f.baseUrl,
   apiKey: f.apiKey,
+  apiFormat: f.apiFormat,
   models: f.models,
   temperature: f.temperature,
   maxTokens: f.maxTokens,
@@ -228,7 +233,8 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     setForm(toForm(p))
     setEditingId(p.id)
     setPresetNote('')
-    setModels([])
+    // 编辑时直接带出上次拉取的模型列表，不用重新点「拉取」
+    setModels(p.fetchedModels || [])
     setTestResult(null)
     setShowKey(false)
     setFormOpen(true)
@@ -244,6 +250,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
       const r = await window.api.settings.testEmbedding({
         baseUrl: form.baseUrl,
         apiKey: form.apiKey,
+        apiFormat: form.apiFormat,
         models: form.models,
         temperature: form.temperature,
         maxTokens: form.maxTokens,
@@ -295,7 +302,10 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     try {
       const r = await window.api.settings.test(toModel(form))
       setTestResult(r)
-      if (r.ok && r.models) setModels(r.models)
+      if (r.ok && r.models) {
+        setModels(r.models)
+        patchForm({ fetchedModels: r.models })
+      }
       toast(r.ok ? 'success' : 'error', r.message)
     } catch (err) {
       setTestResult({ ok: false, message: (err as Error).message })
@@ -306,8 +316,10 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
 
   const fetchModels = async (): Promise<void> => {
     try {
-      const list = await window.api.settings.models(toModel(form))
+      // 已保存的供应商把 id 一起传过去：主进程拉取成功后直接写库，下次打开表单即可选用
+      const list = await window.api.settings.models({ ...toModel(form), providerId: editingId || undefined } as never)
       setModels(list)
+      patchForm({ fetchedModels: list })
       toast('success', `获取到 ${list.length} 个模型`)
     } catch (err) {
       toast('error', `获取模型失败：${(err as Error).message}`)
@@ -549,13 +561,26 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
             <Field label="配置名称">
               <input className="input" value={form.name} onChange={(e) => patchForm({ name: e.target.value })} placeholder="例如 DeepSeek 主号" />
             </Field>
-            <Field label="API 地址" hint="任意 OpenAI 兼容服务，需包含 /v1">
+            <Field
+              label="API 地址"
+              hint={form.apiFormat === 'anthropic' ? '例如 https://api.anthropic.com，软件会自动拼接 /v1/messages' : '任意 OpenAI 兼容服务，需包含 /v1'}
+            >
               <input
                 className="input font-mono text-[12px]"
                 value={form.baseUrl}
                 onChange={(e) => patchForm({ baseUrl: e.target.value })}
-                placeholder="https://your-host/v1"
+                placeholder={form.apiFormat === 'anthropic' ? 'https://api.anthropic.com' : 'https://your-host/v1'}
               />
+            </Field>
+            <Field label="API 格式" hint={form.apiFormat === 'anthropic' ? 'Claude 原生协议（x-api-key + /v1/messages）' : '绝大多数中转与服务商都是这种'}>
+              <select
+                className="input"
+                value={form.apiFormat || 'openai'}
+                onChange={(e) => patchForm({ apiFormat: e.target.value as 'openai' | 'anthropic' })}
+              >
+                <option value="openai">OpenAI 兼容（/chat/completions）</option>
+                <option value="anthropic">Anthropic（Claude 原生 /messages）</option>
+              </select>
             </Field>
           </div>
 
@@ -673,13 +698,27 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                 onChange={(e) => patchForm({ temperature: Number(e.target.value) })}
               />
             </Field>
-            <Field label="单次最大输出 tokens">
-              <input
-                type="number"
-                className="input"
-                value={form.maxTokens}
-                onChange={(e) => patchForm({ maxTokens: Number(e.target.value) })}
-              />
+            <Field label="单次最大输出 tokens" hint="0 = 自动：不设上限，模型支持多少就输出多少">
+              <div className="flex items-center gap-3">
+                <select
+                  className="input w-36"
+                  value={form.maxTokens > 0 ? 'manual' : 'auto'}
+                  onChange={(e) => patchForm({ maxTokens: e.target.value === 'auto' ? 0 : 8192 })}
+                >
+                  <option value="auto">自动（推荐）</option>
+                  <option value="manual">手动设置</option>
+                </select>
+                {form.maxTokens > 0 && (
+                  <input
+                    type="number"
+                    min={256}
+                    step={256}
+                    className="input w-28"
+                    value={form.maxTokens}
+                    onChange={(e) => patchForm({ maxTokens: Math.max(0, Number(e.target.value) || 0) })}
+                  />
+                )}
+              </div>
             </Field>
             <Field label="额外请求头（JSON）">
               <input

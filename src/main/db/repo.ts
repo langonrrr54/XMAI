@@ -1029,6 +1029,8 @@ interface ProviderRow {
   max_tokens: number
   extra_headers: string
   preset: string
+  api_format?: string
+  fetched_models?: string
   created_at: number
   updated_at: number
 }
@@ -1044,6 +1046,8 @@ function mapProvider(r: ProviderRow): ProviderProfile {
     maxTokens: r.max_tokens,
     extraHeaders: r.extra_headers,
     preset: r.preset,
+    apiFormat: r.api_format === 'anthropic' ? 'anthropic' : 'openai',
+    fetchedModels: j<string[]>(r.fetched_models || '[]', []),
     active: false,
     createdAt: r.created_at,
     updatedAt: r.updated_at
@@ -1065,8 +1069,8 @@ export const providerRepo = {
     const id = newId('pr_')
     const t = now()
     runRaw(
-      `INSERT INTO providers(id,name,base_url,api_key,models,temperature,max_tokens,extra_headers,preset,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO providers(id,name,base_url,api_key,models,temperature,max_tokens,extra_headers,preset,api_format,fetched_models,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         id,
         input.name,
@@ -1077,6 +1081,8 @@ export const providerRepo = {
         input.maxTokens,
         input.extraHeaders || '',
         input.preset || 'custom',
+        input.apiFormat === 'anthropic' ? 'anthropic' : 'openai',
+        JSON.stringify((input.fetchedModels || []).slice(0, 500)),
         t,
         t
       ]
@@ -1089,8 +1095,11 @@ export const providerRepo = {
     const models = patch.models
       ? JSON.stringify({ ...EMPTY_MODELS, ...j<Partial<ModelSettings['models']>>(cur.models, {}), ...patch.models })
       : cur.models
+    const fetched = patch.fetchedModels
+      ? JSON.stringify(patch.fetchedModels.slice(0, 500))
+      : cur.fetched_models ?? '[]'
     runRaw(
-      `UPDATE providers SET name=?, base_url=?, api_key=?, models=?, temperature=?, max_tokens=?, extra_headers=?, preset=?, updated_at=? WHERE id=?`,
+      `UPDATE providers SET name=?, base_url=?, api_key=?, models=?, temperature=?, max_tokens=?, extra_headers=?, preset=?, api_format=?, fetched_models=?, updated_at=? WHERE id=?`,
       [
         patch.name ?? cur.name,
         patch.baseUrl ?? cur.base_url,
@@ -1100,6 +1109,8 @@ export const providerRepo = {
         patch.maxTokens ?? cur.max_tokens,
         patch.extraHeaders ?? cur.extra_headers,
         patch.preset ?? cur.preset,
+        (patch.apiFormat ?? (cur.api_format || 'openai')) === 'anthropic' ? 'anthropic' : 'openai',
+        fetched,
         now(),
         id
       ]

@@ -16,6 +16,7 @@ export function providerToModel(p: ProviderProfile): ModelSettings {
   return {
     baseUrl: p.baseUrl,
     apiKey: p.apiKey,
+    apiFormat: p.apiFormat || 'openai',
     models: p.models,
     temperature: p.temperature,
     maxTokens: p.maxTokens,

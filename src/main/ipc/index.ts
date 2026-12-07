@@ -26,12 +26,13 @@ import {
   embeddingRepo,
   foreshadowRepo,
   outlineRepo,
+  providerRepo,
   publishRepo,
   volumeSummaryRepo,
   memoryRepo
 } from '../db/repo'
 import { getDataDir, getDbFilePath, persistNow } from '../db/database'
-import { loadSettings, saveSettings } from '../settings'
+import { getActiveProviderId, loadSettings, saveSettings } from '../settings'
 import { chat, embedDetailed, listModels, normalizeBaseUrl } from '../llm/client'
 import {
   generateBible,
@@ -137,6 +138,16 @@ export function registerIpc(): void {
       async (task) => {
         taskCenter.update(task.id, { phase: 'request', message: '正在请求供应商…' })
         const list = await listModels(model)
+        // 拉取成功后存进供应商记录：下次打开表单直接可选用，不用重新拉取。
+        // 未保存过的表单没有记录，界面会在保存时带上列表（通过 fetchedModels 字段）。
+        const providerId = (override as { providerId?: string } | undefined)?.providerId || getActiveProviderId()
+        if (providerId && providerRepo.get(providerId)) {
+          try {
+            providerRepo.update(providerId, { fetchedModels: list.slice(0, 500) })
+          } catch (err) {
+            console.warn('[ipc] 保存模型列表失败', err)
+          }
+        }
         return { result: list, message: `拿到 ${list.length} 个模型` }
       }
     )

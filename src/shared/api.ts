@@ -91,7 +91,8 @@ export interface XmApi {
     get(): Promise<AppSettings>
     save(patch: Partial<AppSettings>): Promise<AppSettings>
     test(model?: ModelSettings): Promise<TestModelResult>
-    models(model?: ModelSettings): Promise<string[]>
+    /** 拉取模型列表；传入 providerId 时结果同时写进该供应商记录，下次打开表单免拉取 */
+    models(model?: ModelSettings & { providerId?: string }): Promise<string[]>
     /** 测试向量模型是否可用；不可用时检索会回退本地哈希 */
     testEmbedding(model?: ModelSettings): Promise<{
       ok: boolean

@@ -196,9 +196,14 @@ export interface BookCreateInput {
   autoOutline?: boolean
 }
 
+/** 供应商的接口协议。openai 为默认；anthropic 走 Claude 原生 /v1/messages */
+export type ApiFormat = 'openai' | 'anthropic'
+
 export interface ModelSettings {
   baseUrl: string
   apiKey: string
+  /** 接口协议；旧配置没有此字段时按 openai 处理 */
+  apiFormat?: ApiFormat
   /** 各用途模型分工，留空则回退到 defaultModel */
   models: {
     default: string
@@ -210,10 +215,13 @@ export interface ModelSettings {
     image: string
   }
   temperature: number
+  /** 单次最大输出。0 = 自动：不设上限，模型支持多少就用多少 */
   maxTokens: number
   concurrency: number
   /** 服务商附加请求头，JSON 字符串 */
   extraHeaders: string
+  /** 上次拉取到的可用模型列表（缓存，避免每次重开表单都要重新拉取） */
+  fetchedModels?: string[]
 }
 
 /** 一套已保存的供应商配置（可多套并存，切换即生效） */
@@ -226,6 +234,11 @@ export interface ProviderProfile {
   temperature: number
   maxTokens: number
   extraHeaders: string
+  /** 接口协议：openai 兼容 或 anthropic 原生 */
+  apiFormat?: ApiFormat
+  /** 上次拉取到的模型列表 */
+  fetchedModels?: string[]
+  /** 来源预设 id（custom / deepseek / openai ...） */
   /** 来源预设 id（custom / deepseek / openai ...） */
   preset: string
   active: boolean
