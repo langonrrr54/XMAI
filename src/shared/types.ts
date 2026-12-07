@@ -78,6 +78,8 @@ export interface ConceptOption {
   goldenFinger: string
   sellingPoints: string[]
   openingScene: string
+  /** 主线句：谁 + 在什么困境下 + 为了什么目标 + 对抗什么力量 + 最终得到或失去什么 */
+  mainline?: string
   /** 短故事专用：故事结构预览 */
   structure?: string
 }
@@ -129,6 +131,9 @@ export interface OutlineNode {
   status: 'pending' | 'done'
 }
 
+/** 伏笔类型，对应番茄作家课堂的伏笔五分类 */
+export type ForeshadowingKind = '主线' | '人物' | '道具' | '世界观' | '误导'
+
 export interface Foreshadowing {
   id: string
   bookId: string
@@ -137,6 +142,8 @@ export interface Foreshadowing {
   plantedChapterNo: number
   resolveByChapterNo: number
   status: 'open' | 'resolved' | 'abandoned'
+  /** 未分类时为空字符串（旧书库里的伏笔） */
+  kind?: ForeshadowingKind | ''
   updatedAt: number
 }
 

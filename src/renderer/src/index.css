@@ -11,6 +11,11 @@
   --color-app: #080a0f;
   --color-line: #ffffff;
   --color-field: rgba(0, 0, 0, 0.3);
+  /* 状态标签的语义色：深色主题用浅色系，浅色主题在下方覆盖成深色系 */
+  --color-ok: #6ee7b7;
+  --color-warn: #fcd34d;
+  --color-info: #7dd3fc;
+  --color-danger: #fca5a5;
   --font-serif-cn: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'SimSun', serif;
 }
 
@@ -30,6 +35,10 @@ html[data-theme='dark'] {
   --color-field: rgba(0, 0, 0, 0.3);
   --color-mist-400: #8b93a7;
   --color-mist-300: #aab1c2;
+  --color-ok: #6ee7b7;
+  --color-warn: #fcd34d;
+  --color-info: #7dd3fc;
+  --color-danger: #fca5a5;
 }
 
 html[data-theme='light'] {
@@ -42,6 +51,10 @@ html[data-theme='light'] {
   --color-field: rgba(15, 23, 42, 0.045);
   --color-mist-400: #667085;
   --color-mist-300: #4b5563;
+  --color-ok: #047857;
+  --color-warn: #b45309;
+  --color-info: #0369a1;
+  --color-danger: #b91c1c;
 }
 
 /* ---------------- 主题色（深色模式） ---------------- */

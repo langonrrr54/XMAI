@@ -48,6 +48,10 @@ export default function MemoryTab({
     void load()
   }, [load, dataVersion])
 
+  // 计划回收的章号已经写过了却还没回收：与写作时注入上下文的判断保持一致
+  const isOverdue = (f: Foreshadowing): boolean =>
+    f.status === 'open' && f.resolveByChapterNo > 0 && (overview?.chapterCount ?? 0) > f.resolveByChapterNo
+
   const search = async (): Promise<void> => {
     if (!q.trim()) return
     setSearching(true)
@@ -179,26 +183,39 @@ export default function MemoryTab({
               <p className="py-4 text-center text-[11.5px] text-fg/25">AI 会在写作时自动登记新伏笔，也可以手动补录。</p>
             ) : (
               <div className="space-y-1.5">
-                {fs.map((f) => (
-                  <div key={f.id} className="flex items-start gap-2 rounded-lg border border-line/6 bg-fg/[0.02] px-2.5 py-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 text-[12px] text-fg/75">
-                        {f.status === 'open' ? <Sparkles size={11} className="text-accent/70" /> : <BookmarkCheck size={11} className="text-emerald-400/70" />}
-                        <span className="truncate">{f.name}</span>
-                        <span className="text-[10px] text-fg/25">{cnStatus(f.status)}</span>
+                {/* 逾期未回收的伏笔排在最前面：写作时会被重点提醒，界面上也要一眼看到 */}
+                {[...fs]
+                  .sort((a, b) => Number(isOverdue(b)) - Number(isOverdue(a)))
+                  .map((f) => {
+                    const overdue = isOverdue(f)
+                    return (
+                      <div
+                        key={f.id}
+                        className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 ${overdue ? 'border-warn/40 bg-warn/[0.06]' : 'border-line/6 bg-fg/[0.02]'}`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-[12px] text-fg/75">
+                            {f.status === 'open' ? <Sparkles size={11} className="text-accent/70" /> : <BookmarkCheck size={11} className="text-ok" />}
+                            <span className="truncate">{f.name}</span>
+                            {f.kind && (
+                              <span className="shrink-0 rounded border border-line/10 px-1 text-[10px] text-fg/35">{f.kind}</span>
+                            )}
+                            {overdue && <span className="shrink-0 text-[10px] font-medium text-warn">逾期未回收</span>}
+                            <span className="text-[10px] text-fg/25">{cnStatus(f.status)}</span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-fg/25">
+                            第{f.plantedChapterNo || '?'}章埋 · 计划第{f.resolveByChapterNo || '?'}章前回收
+                            {f.note ? ` · ${f.note}` : ''}
+                          </div>
+                        </div>
+                        {f.status === 'open' && (
+                          <button className="shrink-0 text-[10px] text-ok hover:text-ok" onClick={() => void resolveFs(f.name)}>
+                            标记回收
+                          </button>
+                        )}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-fg/25">
-                        第{f.plantedChapterNo || '?'}章埋 · 计划第{f.resolveByChapterNo || '?'}章前回收
-                        {f.note ? ` · ${f.note}` : ''}
-                      </div>
-                    </div>
-                    {f.status === 'open' && (
-                      <button className="shrink-0 text-[10px] text-emerald-300/60 hover:text-emerald-300" onClick={() => void resolveFs(f.name)}>
-                        标记回收
-                      </button>
-                    )}
-                  </div>
-                ))}
+                    )
+                  })}
               </div>
             )}
           </div>

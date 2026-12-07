@@ -192,7 +192,7 @@ export default function LibraryPage(): React.ReactNode {
                         <span
                           className={`rounded px-1 py-0.5 text-[9px] backdrop-blur ${
                             b.status === 'writing'
-                              ? 'bg-emerald-500/20 text-emerald-300'
+                              ? 'bg-emerald-500/20 text-ok'
                               : b.status === 'completed'
                                 ? 'bg-black/40 text-white/80'
                                 : 'bg-black/40 text-white/60'
@@ -236,7 +236,7 @@ export default function LibraryPage(): React.ReactNode {
                         <BookOpen size={13} /> 打开创作台
                       </button>
                       <button
-                        className="flex w-full items-center gap-2 px-3 py-2 text-[12px] text-red-300 hover:bg-red-500/10"
+                        className="flex w-full items-center gap-2 px-3 py-2 text-[12px] text-danger hover:bg-red-500/10"
                         onClick={() => {
                           setMenuFor(null)
                           setConfirmDelete(b)

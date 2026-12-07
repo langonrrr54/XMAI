@@ -1,7 +1,7 @@
 /**
  * 书籍铸造：一句话灵感 → 选题方案 → 设定库 → 分卷大纲 → 章节细纲
  */
-import type { Book, ConceptOption, ConceptRequest, OutlineNode } from '@shared/types'
+import type { Book, ConceptOption, ConceptRequest, Foreshadowing, OutlineNode } from '@shared/types'
 import { chat, extractJson } from '../llm/client'
 import * as P from '../llm/prompts'
 import { loadSettings } from '../settings'
@@ -48,6 +48,7 @@ export async function generateConcepts(req: ConceptRequest): Promise<ConceptOpti
     goldenFinger: o.goldenFinger || '',
     sellingPoints: Array.isArray(o.sellingPoints) ? o.sellingPoints : [],
     openingScene: o.openingScene || '',
+    mainline: o.mainline || '',
     structure: o.structure || ''
   }))
 }
@@ -58,12 +59,27 @@ interface RawBible {
   world?: string
   tone?: string
   powerSystem?: { name?: string; levels?: string[]; cost?: string; ceiling?: string }
-  characters?: { name: string; role?: string; profile?: string; desire?: string; weakness?: string; speech?: string; relations?: string; state?: Record<string, unknown> }[]
-  factions?: { name: string; profile?: string }[]
+  characters?: {
+    name: string
+    role?: string
+    profile?: string
+    desire?: string
+    weakness?: string
+    speech?: string
+    relations?: string
+    values?: string
+    goal?: string
+    pressure?: string
+    tags?: string
+    arc?: string
+    state?: Record<string, unknown>
+  }[]
+  storyLines?: { name?: string; lead?: string; goal?: string; conflict?: string; purpose?: string }[]
+  factions?: { name: string; profile?: string; motive?: string }[]
   locations?: { name: string; profile?: string }[]
   items?: { name: string; profile?: string }[]
   rules?: string[]
-  foreshadowing?: { name: string; note?: string; plantAt?: number; resolveBy?: number }[]
+  foreshadowing?: { name: string; note?: string; kind?: string; plantAt?: number; resolveBy?: number }[]
 }
 
 /**
@@ -112,15 +128,32 @@ export async function generateBible(bookId: string): Promise<number> {
   const b = await chatJsonWithRetry<RawBible>(
     settings,
     [
-      { role: 'system', content: P.bibleSystem(book.workType) },
+      { role: 'system', content: P.bibleSystem(book.workType, book.genre) },
       { role: 'user', content: P.conceptToBiblePrompt(concept, book) }
     ],
-    { purpose: 'planner', maxTokens: 8000 }
+    { purpose: 'planner', maxTokens: 10000 }
   )
   bibleRepo.clear(bookId)
 
   if (b.world) bibleRepo.upsert({ bookId, kind: 'world', name: '世界观', content: b.world, importance: 5, locked: true })
   if (b.tone) bibleRepo.upsert({ bookId, kind: 'world', name: '叙事基调', content: b.tone, importance: 4 })
+  // 主线句是整本书的骨架，锁定后每章都会注入，防止剧情跑偏
+  if (concept.mainline?.trim()) {
+    bibleRepo.upsert({ bookId, kind: 'rule', name: '主线句', content: concept.mainline.trim(), importance: 5, locked: true })
+  }
+  // 并行故事线：作为一条设定保存，细纲生成时据此安排切换与交汇
+  const storyLines = (b.storyLines || []).filter((l) => l?.name)
+  if (storyLines.length) {
+    bibleRepo.upsert({
+      bookId,
+      kind: 'world',
+      name: '故事线',
+      content: storyLines
+        .map((l) => [l.name, l.lead ? `主角：${l.lead}` : '', l.goal ? `目标：${l.goal}` : '', l.conflict ? `冲突：${l.conflict}` : '', l.purpose ? `作用：${l.purpose}` : ''].filter(Boolean).join('｜'))
+        .join('\n'),
+      importance: 4
+    })
+  }
   if (b.powerSystem) {
     const ps = b.powerSystem
     const content = [
@@ -146,24 +179,30 @@ export async function generateBible(bookId: string): Promise<number> {
     const content = [
       c.role ? `身份：${c.role}` : '',
       c.profile || '',
+      c.tags ? `反差标签：${c.tags}` : '',
       c.desire ? `核心欲望：${c.desire}` : '',
+      c.values ? `价值态度：${c.values}` : '',
+      c.goal ? `理想目标：${c.goal}` : '',
+      c.pressure ? `外部压力：${c.pressure}` : '',
       c.weakness ? `致命弱点：${c.weakness}` : '',
       c.speech ? `说话习惯：${c.speech}` : '',
+      c.arc ? `人物弧光：${c.arc}` : '',
       c.relations ? `人物关系：${c.relations}` : ''
     ]
       .filter(Boolean)
-      .join('；')
+      .join('\n')
     bibleRepo.upsert({
       bookId,
       kind: 'character',
       name: c.name,
       content,
       state: c.state || {},
-      importance: /主角|女主|反派/.test(c.role || '') ? 5 : 3
+      importance: /主角|女主|男主|反派/.test(c.role || '') ? 5 : 3
     })
   }
   for (const f of b.factions || []) {
-    if (f?.name) bibleRepo.upsert({ bookId, kind: 'faction', name: f.name, content: f.profile || '', importance: 3 })
+    if (!f?.name) continue
+    bibleRepo.upsert({ bookId, kind: 'faction', name: f.name, content: [f.profile || '', f.motive ? `动机：${f.motive}` : ''].filter(Boolean).join('\n'), importance: 3 })
   }
   for (const l of b.locations || []) {
     if (l?.name) bibleRepo.upsert({ bookId, kind: 'location', name: l.name, content: l.profile || '', importance: 2 })
@@ -174,14 +213,17 @@ export async function generateBible(bookId: string): Promise<number> {
   for (const [i, r] of (b.rules || []).entries()) {
     if (r?.trim()) bibleRepo.upsert({ bookId, kind: 'rule', name: `硬设定 ${i + 1}`, content: r, importance: 5, locked: true })
   }
+  const FORESHADOWING_KINDS = ['主线', '人物', '道具', '世界观', '误导']
   for (const f of b.foreshadowing || []) {
     if (f?.name) {
+      const kind = FORESHADOWING_KINDS.includes(f.kind || '') ? (f.kind as Foreshadowing['kind']) : ''
       foreshadowRepo.upsert({
         bookId,
         name: f.name,
         note: f.note || '',
         plantedChapterNo: f.plantAt ?? 1,
-        resolveByChapterNo: f.resolveBy ?? 60
+        resolveByChapterNo: f.resolveBy ?? 60,
+        kind
       })
     }
   }
@@ -192,7 +234,21 @@ export async function generateBible(bookId: string): Promise<number> {
 /* ---------------------------- 分卷大纲 ---------------------------- */
 
 interface RawVolumes {
-  volumes?: { seq?: number; title: string; goal?: string; conflict?: string; antagonist?: string; climax?: string; endState?: string; chapterRange?: string }[]
+  volumes?: {
+    seq?: number
+    stage?: string
+    title: string
+    goal?: string
+    conflict?: string
+    antagonist?: string
+    climax?: string
+    endState?: string
+    payoff?: string
+    cliffhanger?: string
+    expectation?: string
+    storyLines?: string
+    chapterRange?: string
+  }[]
 }
 
 export function parseChapterRange(range: string | undefined, fallbackStart: number, fallbackCount: number): { start: number; end: number } {
@@ -207,7 +263,14 @@ export async function generateVolumeOutline(bookId: string): Promise<number> {
   if (book.workType === 'short') throw new Error('短故事没有分卷大纲，请使用「故事结构」')
   const settings = loadSettings().model
   const bible = bibleRepo.list(bookId)
-  const digest = bible
+  // 主线句、故事线和人物优先进入摘要，保证大纲始终围绕主线
+  const prioritised = [
+    ...bible.filter((b) => b.name === '主线句'),
+    ...bible.filter((b) => b.name === '故事线'),
+    ...bible.filter((b) => b.kind === 'character'),
+    ...bible.filter((b) => b.name !== '主线句' && b.name !== '故事线' && b.kind !== 'character')
+  ]
+  const digest = prioritised
     .slice(0, 25)
     .map((b) => `【${b.kind}】${b.name}：${b.content.slice(0, 180)}`)
     .join('\n')
@@ -223,21 +286,28 @@ export async function generateVolumeOutline(bookId: string): Promise<number> {
   const volumes = rawVolumes.filter((v) => v?.title)
   if (!volumes.length) throw new Error('未解析到分卷大纲')
 
+  const STAGES = ['起', '承', '转', '合']
   const perVolume = Math.max(20, Math.round(book.targetChapters / volumes.length))
   let cursor = 1
   const nodes = volumes.map((v, idx) => {
     const range = parseChapterRange(v.chapterRange, cursor, perVolume)
     cursor = range.end + 1
+    const stage = STAGES.includes(v.stage || '') ? v.stage : ''
     return {
       seq: v.seq ?? idx + 1,
       parentSeq: 0,
       title: v.title,
       goal: [
+        stage ? `阶段：${stage}` : '',
         v.goal ? `目标：${v.goal}` : '',
         v.conflict ? `核心矛盾：${v.conflict}` : '',
         v.antagonist ? `主要对手：${v.antagonist}` : '',
         v.climax ? `卷末高潮：${v.climax}` : '',
         v.endState ? `卷末状态：${v.endState}` : '',
+        v.payoff ? `本卷爽点：${v.payoff}` : '',
+        v.cliffhanger ? `结尾危机：${v.cliffhanger}` : '',
+        v.expectation ? `读者期待：${v.expectation}` : '',
+        v.storyLines ? `故事线安排：${v.storyLines}` : '',
         `章节区间：${range.start}-${range.end}`
       ]
         .filter(Boolean)

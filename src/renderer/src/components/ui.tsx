@@ -70,7 +70,7 @@ export function Toasts(): ReactNode {
             t.type === 'error'
               ? 'border-red-500/30 bg-red-950/80 text-red-200'
               : t.type === 'success'
-                ? 'border-emerald-500/25 bg-emerald-950/80 text-emerald-200'
+                ? 'border-emerald-500/25 bg-emerald-950/80 text-ok'
                 : 'border-line/10 bg-panel2/95 text-fg/85'
           }`}
         >

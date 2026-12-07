@@ -302,13 +302,13 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
       {/* 登录状态 */}
       <div className="panel p-4">
         <div className="flex flex-wrap items-center gap-3">
-          <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${status?.loggedIn ? 'bg-emerald-500/12 text-emerald-300' : 'bg-fg/5 text-fg/40'}`}>
+          <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${status?.loggedIn ? 'bg-emerald-500/12 text-ok' : 'bg-fg/5 text-fg/40'}`}>
             {status?.loggedIn ? <ShieldCheck size={18} /> : <Globe size={18} />}
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-[13.5px] text-fg/90">
               番茄小说作家后台
-              <span className={`rounded px-1.5 py-0.5 text-[10px] ${status?.loggedIn ? 'bg-emerald-500/15 text-emerald-300' : 'bg-accent/12 text-accent'}`}>
+              <span className={`rounded px-1.5 py-0.5 text-[10px] ${status?.loggedIn ? 'bg-emerald-500/15 text-ok' : 'bg-accent/12 text-accent'}`}>
                 {status?.loggedIn ? '已登录（登录态本地保存）' : '未登录'}
               </span>
             </div>
@@ -413,7 +413,7 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
             )
           })}
         </div>
-        {tagReport && <p className="mt-2 text-[11px] text-emerald-300/70">{tagReport}</p>}
+        {tagReport && <p className="mt-2 text-[11px] text-ok">{tagReport}</p>}
         <p className="mt-2 text-[10.5px] leading-relaxed text-fg/25">
           {isShort
             ? '平台规则：最多可选 8 个分类，主分类必选。点「勾选到后台」会按 主分类 → 情节 → 角色 → 情绪 → 背景 逐项点选，选完请人工确认再点右上角「确认」。'
@@ -449,7 +449,7 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
           <div className="space-y-1.5">
             {captures.slice(0, 40).map((c) => (
               <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-line/6 bg-fg/[0.02] px-3 py-2">
-                <span className={`rounded px-1.5 py-0.5 text-[9.5px] ${c.status < 400 ? 'bg-emerald-500/12 text-emerald-300/80' : 'bg-red-500/12 text-red-300/80'}`}>
+                <span className={`rounded px-1.5 py-0.5 text-[9.5px] ${c.status < 400 ? 'bg-emerald-500/12 text-ok' : 'bg-red-500/12 text-danger'}`}>
                   {c.status}
                 </span>
                 <span className="rounded bg-fg/6 px-1.5 py-0.5 text-[9.5px] text-fg/50">{c.method}</span>
@@ -517,7 +517,7 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
                   {busy === `replay-${t.id}` ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} 试发
                 </button>
                 <button
-                  className="rounded p-1 text-fg/30 hover:bg-red-500/15 hover:text-red-300"
+                  className="rounded p-1 text-fg/30 hover:bg-red-500/15 hover:text-danger"
                   onClick={() => void window.api.publish.removeTemplate(t.id).then(setTemplates)}
                 >
                   <Trash2 size={12} />
@@ -559,7 +559,7 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
                     {job && (
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] ${
-                          job.status === 'success' ? 'bg-emerald-500/12 text-emerald-300' : job.status === 'failed' ? 'bg-red-500/12 text-red-300' : 'bg-fg/6 text-fg/45'
+                          job.status === 'success' ? 'bg-emerald-500/12 text-ok' : job.status === 'failed' ? 'bg-red-500/12 text-danger' : 'bg-fg/6 text-fg/45'
                         }`}
                       >
                         {cnStatus(job.status)}
@@ -593,9 +593,9 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
             {jobs.slice(0, 15).map((j) => (
               <div key={j.id} className="flex items-center gap-2 text-[11px] text-fg/45">
                 {j.status === 'success' ? (
-                  <CheckCircle2 size={12} className="text-emerald-400/70" />
+                  <CheckCircle2 size={12} className="text-ok" />
                 ) : j.status === 'failed' ? (
-                  <AlertTriangle size={12} className="text-red-400/70" />
+                  <AlertTriangle size={12} className="text-danger" />
                 ) : (
                   <Spinner className="text-accent/60" />
                 )}

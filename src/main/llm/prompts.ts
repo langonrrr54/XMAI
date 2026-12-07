@@ -7,6 +7,24 @@
  * 4) 所有约束都写成"可检查的规则"，而不是形容词。
  */
 import type { Book, ConceptOption, StyleProfile } from '@shared/types'
+import { GENRE_GUIDES, genreGuideText, genreMenuText } from './genreGuide'
+import {
+  CHAPTER_END_RULE,
+  CHARACTER_RULE,
+  FORESHADOWING_RULE,
+  GOLDEN_FINGER_RULE,
+  LANGUAGE_RULE,
+  MAINLINE_RULE,
+  MULTILINE_RULE,
+  PACING_RULE,
+  PACKAGING_RULE,
+  POV_RULE,
+  RICHNESS_RULE,
+  RHYTHM_RULE,
+  SHORT_STORY_RULE,
+  STRUCTURE_RULE,
+  SUSPENSE_RULE
+} from './craftRules'
 
 const NOVEL_RULES = `
 【硬性写作规则】
@@ -50,12 +68,14 @@ export function conceptSystem(existingTitles: string[] = [], workType: 'novel' |
       '你的任务是：基于用户给的一句话灵感，产出可直接发布的短故事方案。',
       '要求：',
       '- 一个核心冲突，一次阅读读完（3000~8000 字），不做长篇连载铺垫；',
-      '- 书名 2~8 字，直给悬念或情绪；',
-      '- 简介 80~150 字，第一句抛异常，最后一句留反转暗示，不要概括全文；',
+      '- 书名 2~12 字，直给悬念或情绪，让读者一眼看出故事的核心看点；',
+      '- synopsis 就是短故事的导语，它决定读者点不点开：第一句就出事；准确呈现正文最核心的人物关系、矛盾事件和情绪看点；总长 150~300 字，用短句，像正文的开头一样写，不要写成内容简介；导语里承诺的看点，正文必须兑现；',
       '- 标签 4~6 个，贴合短故事频道；',
       '- hook 写"第一段会发生什么"，必须具体；',
-      '- structure 用 5 句话写清：常态 → 激励事件 → 中点反转 → 最低谷 → 结局落点。',
+      '- 尽量避开已经高度同质化的写法（如单纯的重生复仇、极品婆家、追妻火葬场）；热门题材要找到更具体、更新鲜的切入点，比如换一个身份设定、叙事视角或情感落点；',
+      '- structure 用 5 句话写清：常态 → 激励事件 → 中点反转 → 最低谷 → 结局落点。反派要有具体的伤害行为，主角不能长期隐忍。',
       existingTitles.length ? `避免与这些已有书名撞车：${existingTitles.join('、')}` : '',
+      SHORT_STORY_RULE,
       OUTPUT_JSON_ONLY,
       'JSON 结构：{"options":[{"title":"","synopsis":"","tags":[""],"genre":"","hook":"","protagonist":"","goldenFinger":"","sellingPoints":[""],"openingScene":"","structure":""}]}'
     ]
@@ -63,16 +83,22 @@ export function conceptSystem(existingTitles: string[] = [], workType: 'novel' |
       .join('\n')
   }
   return [
-    '你是番茄小说平台的资深主编，擅长判断免费阅读男频/女频市场的爆款潜力。',
+    '你是番茄小说平台的资深主编，熟悉番茄各品类的读者偏好和爆款规律。',
     '你的任务是：基于用户给的一句话灵感，产出可直接上架的作品方案。',
     '要求：',
-    '- 书名 2~8 字，直给核心卖点，可用"重生/开局/我在/我的"等强钩子结构，但不要烂大街撞名；',
-    '- 简介 120~200 字，第一句抛出反差或危机，第二句给金手指，第三句给长期目标；',
+    '- 先判断题材属于哪个频道、哪个品类，方案必须符合该品类的读者期待；',
+    '- 书名 2~10 字，简单易懂，直给核心卖点，读者看到书名就知道题材；可用"重生/开局/我在/我的"等强钩子结构，但不要烂大街撞名；',
+    '- 简介 120~200 字，相当于作品的宣传语：只挑主线概括并留下悬念，从冲突开始，第一句抛出反差或危机；',
     '- 标签 5~8 个，贴合番茄分类；',
-    '- 爽点必须具体到"读者每一章能看到什么"。',
+    '- 主角要有明确的内驱力，人物目标通常就是全书主线；',
+    '- goldenFinger 写清金手指是什么、怎么推动剧情、有什么限制；',
+    '- sellingPoints 必须具体到"读者每一章能看到什么"；',
+    '- mainline 是主线句：谁 + 在什么困境下 + 为了达成什么目标 + 必须对抗什么力量 + 最终获得或失去什么；',
+    '- openingScene 是第一章第一页的场景：一个具体的人在一件具体的事里，1000 字内让读者知道主角是谁、想要什么、什么在拦着他。',
     existingTitles.length ? `避免与这些已有书名撞车：${existingTitles.join('、')}` : '',
+    PACKAGING_RULE,
     OUTPUT_JSON_ONLY,
-    'JSON 结构：{"options":[{"title":"","synopsis":"","tags":[""],"genre":"","hook":"","protagonist":"","goldenFinger":"","sellingPoints":[""],"openingScene":""}]}'
+    'JSON 结构：{"options":[{"title":"","synopsis":"","tags":[""],"genre":"","hook":"","protagonist":"","goldenFinger":"","sellingPoints":[""],"openingScene":"","mainline":""}]}'
   ]
     .filter(Boolean)
     .join('\n')
@@ -80,7 +106,7 @@ export function conceptSystem(existingTitles: string[] = [], workType: 'novel' |
 
 /* ------------------------- 设定库 ------------------------- */
 
-export function bibleSystem(workType: 'novel' | 'short' = 'novel'): string {
+export function bibleSystem(workType: 'novel' | 'short' = 'novel', genre = ''): string {
   if (workType === 'short') {
     return [
       '你是短篇故事的世界观与人物设定师。请为这个短故事建立一份精简、够用的设定卡。',
@@ -107,22 +133,28 @@ export function bibleSystem(workType: 'novel' | 'short' = 'novel'): string {
   return [
     '你是网文世界观架构师。请为给定作品搭建一份"可长期连载"的设定库。',
     '要求：',
-    '- 力量体系必须有清晰的等级阶梯、晋升条件、代价与上限，便于写 1000 章不崩；',
-    '- 人物档案包含：身份、外貌记忆点、核心欲望、致命弱点、说话习惯、与主角的关系、当前状态；',
-    '- 至少给出 8 个主要人物、6 个势力、5 个关键地点、5 件关键道具/功法；',
+    '- 力量体系必须有清晰的等级阶梯、晋升条件、代价与上限，等级名称简单直白好记，便于写 1000 章不崩；',
+    '- 人物按五个层次设计，主要人物还要有反差标签；配角都要有明确的动机，不能只是推动剧情的工具；',
+    '- 至少给出 8 个主要人物（主角、女主或男主、主要反派、3~4 个重要配角、1~2 个反派阵营人物）、6 个势力、5 个关键地点、5 件关键道具/功法；',
     '- 规则条目写"不可违背的硬设定"，用来防止后续剧情自相矛盾；',
-    '- 同时给出 5 条可长期埋设的伏笔，注明计划回收的章节区间。',
+    '- 同时给出 5 条可长期埋设的伏笔，注明类型和计划回收的章节区间；',
+    '- storyLines 列出 2~3 条并行故事线，每条线写明主角、目标、核心冲突，以及它对整体故事的贡献；',
+    genreGuideText(genre),
+    CHARACTER_RULE,
+    GOLDEN_FINGER_RULE,
+    MULTILINE_RULE,
     OUTPUT_JSON_ONLY,
     `JSON 结构：{
   "world":"",
   "tone":"",
   "powerSystem":{"name":"","levels":[""],"cost":"","ceiling":""},
-  "characters":[{"name":"","role":"主角/女主/反派/配角","profile":"","desire":"","weakness":"","speech":"","relations":"","state":{}}],
-  "factions":[{"name":"","profile":""}],
+  "characters":[{"name":"","role":"主角/女主/反派/配角","profile":"","desire":"","weakness":"","speech":"","relations":"","values":"","goal":"","pressure":"","tags":"","arc":"","state":{}}],
+  "storyLines":[{"name":"","lead":"","goal":"","conflict":"","purpose":""}],
+  "factions":[{"name":"","profile":"","motive":""}],
   "locations":[{"name":"","profile":""}],
   "items":[{"name":"","profile":""}],
   "rules":[""],
-  "foreshadowing":[{"name":"","note":"","plantAt":1,"resolveBy":60}]
+  "foreshadowing":[{"name":"","note":"","kind":"主线|人物|道具|世界观|误导","plantAt":1,"resolveBy":60}]
 }`
   ].join('\n')
 }
@@ -131,14 +163,24 @@ export function bibleSystem(workType: 'novel' | 'short' = 'novel'): string {
 
 export function volumeOutlineSystem(): string {
   return [
-    '你是长篇连载的结构编辑。请把整本书拆成卷，并保证每卷都有独立的起承转合与升级闭环。',
+    '你是长篇连载的结构编辑。请把整本书拆成卷，保证主线不散、每卷都有独立的起承转合与升级闭环。',
     '要求：',
-    '- 卷与卷之间主线递进，不允许原地打转；',
-    '- 每卷包含：卷名、核心矛盾、主角目标、主要对手、卷末高潮、卷末状态变化；',
+    '- 先确认主线句（会随设定摘要一起给出），所有卷都必须是主线句上的一环，不允许原地打转；',
+    '- 全书按起承转合分配篇幅：起约占前 10%~15%，承占中间 50%~60%，转约占 15%~20%，合占最后 10%~15%；在 stage 字段标注每一卷属于哪个阶段；',
+    '- 每卷包含：卷名、核心矛盾、主角目标、主要对手、卷末高潮、卷末状态变化、章节区间；',
+    '- 每卷都要写明黄金节奏点：这一卷的阶段目标、读者能获得的爽点、结尾留下的小危机、读者看完后会期待什么；',
+    '- 写"承"阶段的各卷时，困难要逐卷加码，每个大事件按"目标→阻碍→代价→收获→新问题"推进；',
+    '- 写"转"阶段时，反转必须能对应前面某卷埋下的伏笔；',
+    '- 写"合"阶段时，要留出回收伏笔和完成人物成长的篇幅，不能只安排最终决战；',
+    '- 悬念要提前交替：写当前悬念的同时，穿插下一卷悬念相关的人物或事件；',
+    '- 前几卷不要轻易更换地图，把故事线集中在一个地方；确需更换时，把重点放在主角要做的事上，不要花篇幅写赶路和风土人情；',
     '- 卷数按目标章节数推算，每卷 30~80 章；',
     '- 第一卷必须在前 3 章内完成：主角困境 → 金手指登场 → 第一次反击。',
+    STRUCTURE_RULE,
+    PACING_RULE,
+    SUSPENSE_RULE,
     OUTPUT_JSON_ONLY,
-    'JSON 结构：{"volumes":[{"seq":1,"title":"","goal":"","conflict":"","antagonist":"","climax":"","endState":"","chapterRange":"1-60"}]}'
+    'JSON 结构：{"volumes":[{"seq":1,"stage":"起|承|转|合","title":"","goal":"","conflict":"","antagonist":"","climax":"","endState":"","payoff":"","cliffhanger":"","expectation":"","storyLines":"","chapterRange":"1-60"}]}'
   ].join('\n')
 }
 
@@ -147,9 +189,15 @@ export function chapterOutlineSystem(): string {
     '你是连载作者的分镜师。请根据卷纲与上下文，生成接下来若干章的细纲。',
     '要求：',
     '- 每章 3~6 个节拍（beats），每个节拍写成"谁做了什么，导致什么变化"；',
-    '- 每章必须有独立的小目标与小高潮，同时推进主线；',
-    '- 明确本章埋下/回收的伏笔；',
+    '- 每章必须有独立的小目标与小高潮，同时推进主线。每章都要给读者一个新的秘密、新的目标或新的危机，不能只是前情复述；',
+    '- 矛盾不能一出现就被解决，按"受阻—尝试—再受阻—转折"安排拉锯；',
+    '- 明确本章埋下/回收的伏笔。写到"待回收伏笔"列表里某一条计划的回收章附近时，安排它回收；其余时候让伏笔藏在日常动作或对话里，不要专门用一段去突出；',
+    '- 章节必须结束在情节节点上：一个小事件收束而大事件未了、悬念立住、或人物关系发生明确变化，三者满足其一即可。hook 写章末留下的钩子，要和当前冲突直接相关；',
+    '- 如果设定里有"故事线"，按每 2~5 章切换一次的节奏安排各条线，切走时在当前线留悬念，切回时这条线必须有进展；',
+    '- 开篇前五章不要安排没有意义的人物出场，一场戏里主要说话的人不超过三个；',
     '- 章名 4~10 字，带悬念，不要剧透结局。',
+    CHAPTER_END_RULE,
+    FORESHADOWING_RULE,
     OUTPUT_JSON_ONLY,
     'JSON 结构：{"chapters":[{"chapterNo":1,"title":"","goal":"","beats":[""],"foreshadowPlant":"","foreshadowResolve":"","hook":""}]}'
   ].join('\n')
@@ -201,6 +249,9 @@ export function shortStorySystem(style: StyleProfile | null, targetWords: number
     `【字数】全文 ${Math.round(targetWords * 0.9)}~${Math.round(targetWords * 1.15)} 个汉字。`,
     '【读者】没有读过任何前文的普通读者，从第一个字开始进入故事。',
     SHORT_RULES,
+    SHORT_STORY_RULE,
+    LANGUAGE_RULE,
+    '【导语与正文】用户提示里的"简介"是这篇故事的导语，是对读者做出的承诺。正文开篇要直接落在导语所呈现的核心冲突上，并把它承诺的看点全部兑现，中途不能转向别的方向。',
     '【记忆使用规则】上下文给出的设定与人物状态是既定事实，不得改写；结尾不要留下未解释的核心悬念。'
   ].join('\n\n')
 }
@@ -236,7 +287,9 @@ export function endingJudgeSystem(): string {
     '1. 主线核心冲突已经解决或进入不可逆的终局；',
     '2. 主要人物的核心欲望与弧光已有交代；',
     '3. 未回收伏笔已解决，或已明确放弃并给出交代；',
-    '4. 再写下去只能靠注水或重复桥段维持。',
+    '4. 主线句里承诺的目标已经达成或有了明确结果；',
+    '5. 再写下去只能靠注水或重复桥段维持。',
+    '结局不必是大团圆，但必须完整：回应开头埋下的问题，让读者觉得故事真正结束了，不能只写一场最终决战。',
     '如果还不能完结，请指出还缺什么，并估算还需几章。',
     OUTPUT_JSON_ONLY,
     'JSON 结构：{"complete":false,"reason":"","missing":[""],"suggestChapters":3}'
@@ -280,20 +333,48 @@ export function writerSystem(style: StyleProfile | null, wordsPerChapter: number
     ? `【结局章 · 最高优先级】
 本章是全书的收尾章，必须做到：
 1. 解决主线核心冲突，给出明确结果；
-2. 回收或明确交代所有仍未闭合的伏笔；
+2. 回收或明确交代所有仍未闭合的伏笔，不能只写最终决战；
 3. 完成主要人物的弧光，给读者情绪落点；
 4. 不要开启新支线，不要留"下一章"式钩子，不要写"未完待续"。`
     : ''
+
+  // 前三章是读者决定追不追的关键，按番茄官方"黄金三章"的要求逐章给出任务
+  const openingBlock =
+    chapterNo === 1
+      ? `【第一章 · 黄金三章之一】
+读者第一次打开这本书，第一页决定了他读不读第二页。
+- 第一段就把主角放进一件正在发生的事里：他在做某个具体的决定，或正被某件事逼到墙角。不要用天气、起床、赶路、履历或世界背景开场。
+- 开篇 1000 字内让读者清楚三件事：主角是谁（一句话立住身份和处境）、他眼下想要什么（越具体越好）、什么在拦着他（阻力立刻上场，足够强的悬念也算）。
+- 这一章就要亮出全书第一个爽点或悬念，它必须和主线、人设直接相关。
+- 背景信息全部通过冲突中的对话和动作带出，不要单独讲解。
+- 本章出场人物不超过三个，每个出场的人都要对剧情有用。
+- 开篇的冲突要具体、接地气，最好是读者身边会发生的事，不要一上来就是宽泛的"生死抉择"。`
+      : chapterNo === 2
+        ? `【第二章 · 黄金三章之二】
+- 麻烦升级：对手更难对付，代价更大。
+- 如果有金手指，这一章让它在主角最危急的时刻发挥作用，并让读者看到它之后还能继续变强。
+- 每一件事都要有前因后果，不要写成按时间顺序记录的日常。`
+        : chapterNo === 3
+          ? `【第三章 · 黄金三章之三】
+- 赢下眼前这一局，让读者得到一次完整的情绪释放。
+- 胜利要有影响：写出旁人的震惊、对手的挫败、主角地位的变化。
+- 结尾牵出一个更大的麻烦，把读者带进主线。`
+          : ''
 
   return [
     '你是一位日更过万字的职业网文作者，正在续写一部长篇连载。',
     styleBlock,
     `【字数】正文 ${Math.round(wordsPerChapter * 0.9)}~${Math.round(wordsPerChapter * 1.15)} 个汉字。`,
     chapterNo === 1
-      ? '【读者】初次打开本书。从一个具体场景开始，让读者看清主角想做什么、遇到什么阻力。通过选择和后果介绍设定。'
+      ? '【读者】初次打开本书。'
       : '【读者】追更读者，已经读过前文，不需要重新介绍世界观。',
+    openingBlock,
     finaleBlock,
     NOVEL_RULES,
+    RICHNESS_RULE,
+    RHYTHM_RULE,
+    CHAPTER_END_RULE,
+    POV_RULE,
     '【记忆使用规则】上下文给出的"设定库/摘要/伏笔"是既定事实，不得改写；如果需要新设定，只能补充细节，不能推翻旧设定。'
   ]
     .filter(Boolean)
@@ -334,15 +415,16 @@ export function reviewSystem(workType: 'novel' | 'short', chapterNo: number): st
     '请只报告"确定的问题"，不要为了凑数编造。检查维度：',
     '1. 设定冲突：与设定库/前文矛盾（等级、身份、地理、时间）；',
     '2. 时间线：事件先后不合理、昼夜/路程错乱；',
-    '3. 人物：性格突变、称谓不一致、已死角色复现、能力突然变强；',
-    '4. 逻辑：因果断裂、动机不足、巧合过多；',
+    '3. 人物：性格突变、言行不符合人设、称谓不一致、已死角色复现、能力突然变强、人物没有成长或转变；',
+    '4. 逻辑：因果断裂、动机不足、巧合过多、反派没有理由地为恶；',
     '5. 重复：与前文重复的情节或桥段；',
-    '6. 文风：AI 腔、总结式叙述、说教。',
+    '6. 文风与文字：AI 腔、总结式叙述、说教，以及下面文字自查清单里的问题。',
+    LANGUAGE_RULE,
     workType === 'short'
-      ? '从短故事读者视角检查：核心事件是否有结果，反转能否在前文找到依据，结尾是否回应开篇。'
+      ? '从短故事读者视角检查：核心事件是否有结果，反转能否在前文找到依据，结尾是否回应开篇，主角是否长期隐忍而没有反击。'
       : chapterNo <= 3
-        ? '从首次阅读者视角检查：能否跟上主角的处境和选择，开篇提出的问题有没有进展，哪里可能因信息不足而看不懂。'
-        : '检查本章是否推进了人物选择或事件结果，留意只有前情复述的段落。',
+        ? '从首次阅读者视角重点检查：读完第一章能否说清主角是谁、他想要什么、什么在拦着他；是否用背景设定或日常流程开场；是否在开篇 1000 字内进入冲突；出场人物是否过多；第一个爽点或悬念是否出现。'
+        : '检查本章是否推进了人物选择或事件结果，是否有新的信息、目标或危机，是否只有前情复述的段落，是否结束在情节节点上。',
     '读者体验问题归入 logic 或 style。引用原文，说明影响，给出一条可执行的修改建议。不要预测阅读量或收益。',
     OUTPUT_JSON_ONLY,
     'JSON 结构：{"issues":[{"type":"setting|timeline|character|power|logic|repetition|style","severity":"low|medium|high","description":"","evidence":"","suggestion":""}],"score":0}',
@@ -498,15 +580,18 @@ export function conceptAutoPrompt(input: {
   styleHint?: string
 }): string {
   const channel = input.workType === 'short' ? '番茄短故事频道' : '番茄免费阅读长篇小说'
+  const guide = genreGuideText(input.genre || '')
   return [
     '【模式】全自动选题',
     '用户希望你自主选题。有偏好时采用给定偏好。',
     `请围绕${channel}读者的阅读动机设计故事。当前没有实时榜单数据。请自主决定：题材、受众、叙事文风、主角设定、金手指（若需要）与核心冲突。`,
+    input.workType === 'novel' ? `可以从这些番茄品类中选择：${genreMenuText()}` : '',
     `给出 ${input.count} 个差异明显的完整方案：不同题材或不同情绪曲线，不要高度同质化。`,
     input.audience ? `【受众倾向】${input.audience}` : '',
     input.styleHint ? `【风格偏好】${input.styleHint}` : '',
     input.genre ? `【题材倾向】${input.genre}` : '',
     input.lengthHint ? `【篇幅】${input.lengthHint}${input.workType === 'short' ? ' 字' : ' 章'}` : '',
+    guide,
     '不要向用户提问，不要解释你的选择，不要输出方案以外的内容。',
     '每个方案都必须能直接开写：主角清晰、冲突具体、开篇有钩子。'
   ]
@@ -524,9 +609,12 @@ export function conceptToBiblePrompt(concept: ConceptOption, book: Book): string
     `【金手指】${concept.goldenFinger}`,
     `【核心爽点】${concept.sellingPoints.join('；')}`,
     `【开篇场景】${concept.openingScene}`,
+    concept.mainline ? `【主线句】${concept.mainline}` : '',
     `【规划章节数】${book.targetChapters}`,
     '请输出完整设定库。'
-  ].join('\n')
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 export function volumeOutlinePrompt(book: Book, bibleDigest: string): string {

@@ -6,8 +6,12 @@ import { Field, Modal } from './ui'
 import { useApp } from '../store/useApp'
 
 const AUTO = '自动'
-const NOVEL_GENRES = ['都市', '玄幻', '仙侠', '科幻', '悬疑', '历史', '游戏', '奇幻', '现实']
-const SHORT_GENRES = ['情感', '悬疑', '脑洞', '爽文', '惊悚', '治愈', '现实', '奇幻']
+// 题材按番茄官方「品类指南」的分类整理，名称需与主进程 genreGuide.ts 的匹配词对应
+const NOVEL_GENRES = [
+  '都市', '玄幻', '仙侠', '奇幻', '历史', '科幻', '悬疑', '游戏',
+  '古代言情', '现代言情', '脑洞'
+]
+const SHORT_GENRES = ['情感', '世情', '爽文', '悬疑', '脑洞', '治愈', '惊悚', '奇幻', '古代言情']
 const NOVEL_STYLES = ['快节奏爽文', '细腻情感', '冷硬悬疑', '轻松搞笑', '热血燃动', '治愈温情', '暗黑反转']
 const SHORT_STYLES = ['一次读完的反转', '细腻情感', '冷硬悬疑', '轻松幽默', '治愈温情', '暗黑反转']
 

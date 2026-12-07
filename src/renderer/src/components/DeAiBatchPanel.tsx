@@ -262,7 +262,7 @@ export default function DeAiBatchPanel({
                     </div>
                   </div>
                   {done ? (
-                    <span className="flex shrink-0 items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                    <span className="flex shrink-0 items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-ok">
                       <CheckCircle2 size={10} /> 已去AI味
                     </span>
                   ) : (

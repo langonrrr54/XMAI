@@ -83,7 +83,7 @@ export default function TaskBar(): React.ReactNode {
 
 /** 任务状态图标（供页面内按钮复用） */
 export function TaskIcon({ status }: { status?: AppTask['status'] }): React.ReactNode {
-  if (status === 'done') return <CheckCircle2 size={13} className="text-emerald-400" />
-  if (status === 'error') return <XCircle size={13} className="text-red-400" />
+  if (status === 'done') return <CheckCircle2 size={13} className="text-ok" />
+  if (status === 'error') return <XCircle size={13} className="text-danger" />
   return <Loader2 size={13} className="animate-spin" />
 }

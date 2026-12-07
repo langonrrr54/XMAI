@@ -363,14 +363,11 @@ export default function ChapterEditor(): React.ReactNode {
             <span>{words} 字</span>
             <span>·</span>
             <span>{cnStatus(chapter.status)}</span>
-            {chapter.status !== 'planned' && chapter.wordCount > 0 && (
+            {/* 状态已是「已审校」时不重复显示；只提醒还没审、或改过之后需要重审的情况 */}
+            {chapter.status !== 'planned' && chapter.wordCount > 0 && (chapter.reviewDoneAt || 0) === 0 && (
               <>
                 <span>·</span>
-                {(chapter.reviewDoneAt || 0) > 0 ? (
-                  <span className="text-emerald-300/50">已审校</span>
-                ) : (
-                  <span className="text-amber-300/70">{dirty ? '有修改，待重审' : '待审校'}</span>
-                )}
+                <span className="text-warn">{dirty ? '有修改，待重审' : '待审校'}</span>
               </>
             )}
             <span>·</span>
@@ -575,7 +572,7 @@ export default function ChapterEditor(): React.ReactNode {
         }
       >
         {issues.length === 0 ? (
-          <p className="py-6 text-center text-[13px] text-emerald-300/80">未发现设定冲突、时间线错乱或人物崩坏。</p>
+          <p className="py-6 text-center text-[13px] text-ok">未发现设定冲突、时间线错乱或人物崩坏。</p>
         ) : (
           <div className="space-y-2.5">
             {issues.map((i, idx) => (
@@ -583,7 +580,7 @@ export default function ChapterEditor(): React.ReactNode {
                 <div className="flex items-center gap-2">
                   <span
                     className={`rounded px-1.5 py-0.5 text-[10px] ${
-                      i.severity === 'high' ? 'bg-red-500/15 text-red-300' : i.severity === 'medium' ? 'bg-accent/15 text-accent' : 'bg-fg/8 text-fg/50'
+                      i.severity === 'high' ? 'bg-red-500/15 text-danger' : i.severity === 'medium' ? 'bg-accent/15 text-accent' : 'bg-fg/8 text-fg/50'
                     }`}
                   >
                     {i.severity === 'high' ? '严重' : i.severity === 'medium' ? '中等' : '轻微'}
@@ -592,7 +589,7 @@ export default function ChapterEditor(): React.ReactNode {
                 </div>
                 <p className="mt-1.5 text-[12.5px] leading-relaxed text-fg/80">{i.description}</p>
                 {i.evidence && <p className="mt-1 text-[11.5px] leading-relaxed text-fg/35">证据：{i.evidence}</p>}
-                {i.suggestion && <p className="mt-1 text-[11.5px] leading-relaxed text-emerald-300/60">建议：{i.suggestion}</p>}
+                {i.suggestion && <p className="mt-1 text-[11.5px] leading-relaxed text-ok">建议：{i.suggestion}</p>}
               </div>
             ))}
           </div>

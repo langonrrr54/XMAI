@@ -208,6 +208,14 @@ function migrate(): void {
     }
   }
 
+  // v8：伏笔类型（主线 / 人物 / 道具 / 世界观 / 误导）
+  if (current < 8) {
+    const cols = allRaw<{ name: string }>('PRAGMA table_info(foreshadowing)')
+    if (!cols.some((c) => c.name === 'kind')) {
+      execRaw("ALTER TABLE foreshadowing ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+    }
+  }
+
   runRaw('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
     'schema_version',
     String(SCHEMA_VERSION)

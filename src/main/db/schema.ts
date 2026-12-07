@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS foreshadowing (
   planted_chapter_no INTEGER NOT NULL DEFAULT 0,
   resolve_by_chapter_no INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'open',
+  /** 伏笔类型：主线 / 人物 / 道具 / 世界观 / 误导 */
+  kind TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fs_book ON foreshadowing(book_id, status);

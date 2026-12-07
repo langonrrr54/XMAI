@@ -170,7 +170,8 @@ export async function buildChapterContext(input: {
     const isOverdue = overdue.includes(f)
     const due = f.resolveByChapterNo > 0 ? '计划第' + f.resolveByChapterNo + '章前回收' : '未定回收章'
     const flag = isOverdue ? '【逾期未回收，本章必须处理或明确交代】' : ''
-    return flag + f.name + '（第' + f.plantedChapterNo + '章埋下，' + due + '）：' + f.note
+    const kind = f.kind ? f.kind + '伏笔' : '伏笔'
+    return flag + kind + '「' + f.name + '」（第' + f.plantedChapterNo + '章埋下，' + due + '）：' + f.note
   })
   push('待回收伏笔', fsLines.join('\n'), Math.min(1400, usable * 0.05))
 

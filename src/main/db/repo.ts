@@ -611,6 +611,7 @@ interface FsRow {
   planted_chapter_no: number
   resolve_by_chapter_no: number
   status: string
+  kind?: string
   updated_at: number
 }
 
@@ -623,6 +624,7 @@ function mapFs(r: FsRow): Foreshadowing {
     plantedChapterNo: r.planted_chapter_no,
     resolveByChapterNo: r.resolve_by_chapter_no,
     status: r.status as Foreshadowing['status'],
+    kind: (r.kind || '') as Foreshadowing['kind'],
     updatedAt: r.updated_at
   }
 }
@@ -644,19 +646,21 @@ export const foreshadowRepo = {
     plantedChapterNo?: number
     resolveByChapterNo?: number
     status?: Foreshadowing['status']
+    kind?: Foreshadowing['kind'] | ''
   }): string {
     const existed = input.id
       ? getRaw<FsRow>('SELECT * FROM foreshadowing WHERE id=?', [input.id])
       : getRaw<FsRow>('SELECT * FROM foreshadowing WHERE book_id=? AND name=? LIMIT 1', [input.bookId, input.name])
     if (existed) {
       runRaw(
-        'UPDATE foreshadowing SET name=?, note=?, planted_chapter_no=?, resolve_by_chapter_no=?, status=?, updated_at=? WHERE id=?',
+        'UPDATE foreshadowing SET name=?, note=?, planted_chapter_no=?, resolve_by_chapter_no=?, status=?, kind=?, updated_at=? WHERE id=?',
         [
           input.name,
           input.note ?? existed.note,
           input.plantedChapterNo ?? existed.planted_chapter_no,
           input.resolveByChapterNo ?? existed.resolve_by_chapter_no,
           input.status ?? existed.status,
+          input.kind || existed.kind || '',
           now(),
           existed.id
         ]
@@ -665,7 +669,7 @@ export const foreshadowRepo = {
     }
     const id = input.id || newId('fs_')
     runRaw(
-      'INSERT INTO foreshadowing(id,book_id,name,note,planted_chapter_no,resolve_by_chapter_no,status,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+      'INSERT INTO foreshadowing(id,book_id,name,note,planted_chapter_no,resolve_by_chapter_no,status,kind,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
       [
         id,
         input.bookId,
@@ -674,6 +678,7 @@ export const foreshadowRepo = {
         input.plantedChapterNo ?? 0,
         input.resolveByChapterNo ?? 0,
         input.status || 'open',
+        input.kind || '',
         now()
       ]
     )

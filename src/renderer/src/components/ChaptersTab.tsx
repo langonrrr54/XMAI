@@ -161,16 +161,16 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
                 {ch?.summary && (
                   <>
                     <span>·</span>
-                    <span className="text-emerald-300/50">已入记忆库</span>
+                    <span className="text-ok">已入记忆库</span>
                   </>
                 )}
                 {written && (
                   <>
                     <span>·</span>
                     {(ch!.reviewDoneAt || 0) > 0 ? (
-                      <span className="text-emerald-300/50">已审校</span>
+                      <span className="text-ok">已审校</span>
                     ) : (
-                      <span className="text-amber-300/70">待审校</span>
+                      <span className="text-warn">待审校</span>
                     )}
                   </>
                 )}
@@ -186,6 +186,11 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
               {written && (
                 <button className="btn-ghost btn-sm" disabled={readerBusy} onClick={() => void openReader(ch!.id)}>
                   <BookOpen size={13} /> 阅读全文
+                </button>
+              )}
+              {written && (ch!.reviewDoneAt || 0) === 0 && (
+                <button className="btn-ghost btn-sm" disabled={locked} onClick={() => void reviewPending()}>
+                  {busy === 'review' ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />} 补审
                 </button>
               )}
               {written && (
@@ -233,7 +238,7 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
       <div className="mb-4 flex items-center gap-2">
         <div className="text-[12px] text-fg/35">
           共 {chapters.length} 章 · 待写细纲 {pending.length} 章
-          {needsReview > 0 && <span className="text-amber-300/70"> · 待审校 {needsReview} 章</span>}
+          {needsReview > 0 && <span className="text-warn"> · 待审校 {needsReview} 章</span>}
         </div>
         <div className="flex-1" />
         {needsReview > 0 && (
@@ -298,23 +303,23 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
                   {c.summary && (
                     <>
                       <span>·</span>
-                      <span className="text-emerald-300/40">已入记忆库</span>
+                      <span className="text-ok">已入记忆库</span>
                     </>
                   )}
                   {c.status !== 'planned' && c.wordCount > 0 && (
                     <>
                       <span>·</span>
                       {(c.reviewDoneAt || 0) > 0 ? (
-                        <span className="text-emerald-300/50">已审校</span>
+                        <span className="text-ok">已审校</span>
                       ) : (
-                        <span className="text-amber-300/70">待审校</span>
+                        <span className="text-warn">待审校</span>
                       )}
                     </>
                   )}
                   {(c.deaiDoneAt || 0) > 0 && (
                     <>
                       <span>·</span>
-                      <span className="text-sky-300/50">已去AI味</span>
+                      <span className="text-info">已去AI味</span>
                     </>
                   )}
                 </div>

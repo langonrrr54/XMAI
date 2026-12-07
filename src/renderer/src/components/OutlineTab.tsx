@@ -201,7 +201,7 @@ export default function OutlineTab({ book, onChanged }: { book: Book; onChanged:
                           <div key={c.seq} className="rounded-lg bg-fg/[0.035] px-3 py-2">
                             <div className="flex items-center gap-2 text-[12px] text-fg/70">
                               <span className="text-fg/30">第{c.seq}章</span> {c.title}
-                              {c.status === 'done' && <span className="text-[10px] text-emerald-300/60">已写</span>}
+                              {c.status === 'done' && <span className="text-[10px] text-ok">已写</span>}
                             </div>
                             {c.beats.length > 0 && (
                               <ul className="mt-1 space-y-0.5">

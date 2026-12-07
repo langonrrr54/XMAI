@@ -364,7 +364,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
             >
               <div
                 className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[13px] ${
-                  p.active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-fg/6 text-accent/80'
+                  p.active ? 'bg-emerald-500/15 text-ok' : 'bg-fg/6 text-accent/80'
                 }`}
               >
                 {p.name.slice(0, 1).toUpperCase()}
@@ -373,7 +373,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                 <div className="flex items-center gap-2">
                   <span className="truncate text-[13px] text-fg/90">{p.name}</span>
                   {p.active && (
-                    <span className="flex shrink-0 items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] text-emerald-300">
+                    <span className="flex shrink-0 items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] text-ok">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> 使用中
                     </span>
                   )}
@@ -396,7 +396,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                   <Pencil size={12} /> 编辑
                 </button>
                 <button
-                  className="rounded p-1.5 text-fg/30 hover:bg-red-500/15 hover:text-red-300"
+                  className="rounded p-1.5 text-fg/30 hover:bg-red-500/15 hover:text-danger"
                   disabled={busyId === p.id}
                   onClick={() => void remove(p)}
                   title="删除"
@@ -533,8 +533,8 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
             <div
               className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px] ${
                 testResult.ok
-                  ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-300'
-                  : 'border-red-500/25 bg-red-500/[0.06] text-red-300'
+                  ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-ok'
+                  : 'border-red-500/25 bg-red-500/[0.06] text-danger'
               }`}
             >
               {testResult.ok ? <CheckCircle2 size={14} className="mt-0.5" /> : <XCircle size={14} className="mt-0.5" />}
@@ -584,7 +584,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
             <span className="text-[10.5px] text-fg/25">除默认模型外均可留空，留空则跟随默认</span>
             <div className="flex-1" />
             {models.length > 0 && (
-              <span className="text-[10.5px] text-emerald-300/70">
+              <span className="text-[10.5px] text-ok">
                 已获取 {models.length} 个，可在每个字段右侧下拉选择
               </span>
             )}
@@ -646,7 +646,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                 {embedTestBusy ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} 测试向量模型
               </button>
               {embedResult && (
-                <span className={`text-[10.5px] ${embedResult.ok ? 'text-emerald-300/80' : 'text-amber-300/80'}`}>
+                <span className={`text-[10.5px] ${embedResult.ok ? 'text-ok' : 'text-warn'}`}>
                   {embedResult.message}
                 </span>
               )}

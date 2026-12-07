@@ -161,7 +161,7 @@ export default function BibleTab({ book, onChanged }: { book: Book; onChanged: (
                         <Lock size={9} /> 锁定
                       </span>
                     )}
-                    {e.importance >= 5 && <span className="text-[10px] text-red-300/60">核心</span>}
+                    {e.importance >= 5 && <span className="text-[10px] text-danger">核心</span>}
                   </div>
                   <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg/50">{e.content}</p>
                   {Object.keys(e.state || {}).length > 0 && (
@@ -181,7 +181,7 @@ export default function BibleTab({ book, onChanged }: { book: Book; onChanged: (
                   <button className="rounded p-1 text-fg/40 hover:bg-fg/10 hover:text-fg" onClick={() => setDraft({ ...e })}>
                     <Pencil size={12} />
                   </button>
-                  <button className="rounded p-1 text-fg/40 hover:bg-red-500/15 hover:text-red-300" onClick={() => void remove(e.id)}>
+                  <button className="rounded p-1 text-fg/40 hover:bg-red-500/15 hover:text-danger" onClick={() => void remove(e.id)}>
                     <Trash2 size={12} />
                   </button>
                 </div>

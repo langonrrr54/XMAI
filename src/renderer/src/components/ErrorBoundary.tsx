@@ -38,7 +38,7 @@ export default class ErrorBoundary extends Component<Props, State> {
     return (
       <div className="flex h-full w-full items-center justify-center bg-app p-6">
         <div className="w-[min(720px,100%)] rounded-2xl border border-red-500/25 bg-panel/90 p-6 shadow-2xl">
-          <div className="font-serif-cn text-[17px] font-semibold text-red-300">界面出现异常</div>
+          <div className="font-serif-cn text-[17px] font-semibold text-danger">界面出现异常</div>
           <p className="mt-2 text-[12.5px] leading-relaxed text-fg/60">
             这一步操作触发了渲染错误，数据本身没有丢失。可以返回书库继续，或复制错误信息反馈。
           </p>

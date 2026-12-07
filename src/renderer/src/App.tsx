@@ -90,9 +90,9 @@ function ProgressBar(): React.ReactNode {
                 <span
                   className={`w-20 shrink-0 ${
                     e.type === 'error'
-                      ? 'text-red-400'
+                      ? 'text-danger'
                       : e.type === 'chapter_done'
-                        ? 'text-emerald-400'
+                        ? 'text-ok'
                         : e.type === 'done'
                           ? 'text-accent'
                           : 'text-fg/35'

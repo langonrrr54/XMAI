@@ -274,6 +274,7 @@ function normalizeConceptInput(raw: unknown): ConceptOption {
     goldenFinger: String(c.goldenFinger || ''),
     sellingPoints: Array.isArray(c.sellingPoints) ? c.sellingPoints.map(String) : [],
     openingScene: String(c.openingScene || ''),
+    mainline: c.mainline ? String(c.mainline) : undefined,
     structure: c.structure ? String(c.structure) : undefined
   }
 }
