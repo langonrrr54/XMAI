@@ -140,13 +140,13 @@ function ModelField({
           value={effortValue}
           onChange={(e) => onEffortChange?.(e.target.value)}
           disabled={!onEffortChange}
-          title="思考强度：想得越久答得越稳，也越慢。各模型各设各的"
+          title="思考强度（每个模型各设各的）：想得越久答得越稳，也越慢。留「跟随默认」= 不指定，让模型用它自己的默认档；★ 是模型自己报的默认档。档名（low/high/max 或 light/high/extra_high 等）由模型服务提供，不同模型不一样"
         >
-          <option value="">思考·默认</option>
+          <option value="">跟随默认</option>
           {efforts.map((e) => (
             <option key={e} value={e}>
-              思考·{e}
-              {defaultEffort === e ? '★' : ''}
+              {e}
+              {defaultEffort === e ? ' ★' : ''}
             </option>
           ))}
         </select>
@@ -741,6 +741,10 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               )}
             </div>
           </div>
+
+          <p className="text-[10.5px] leading-relaxed text-fg/30">
+            每个模型格子最右边的下拉是「思考强度」（每个模型各设各的）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「跟随默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
+          </p>
 
           <div className="grid gap-3 md:grid-cols-2">
             <Field label="温度" hint="0.7~0.95 更像网文">
