@@ -53,6 +53,8 @@ test('recover a manuscript from snapshots and preserve unreadable files', async 
   assert.ok(fs.readdirSync(dir).some(name => name.startsWith('xiongmao.db.broken-') && fs.readFileSync(path.join(dir, name), 'utf8') === 'broken'))
 
   const backupDir = path.join(dir, 'backups')
+  // The app leaves a backup whenever it is closed after a change. Clear those, so the files below are the only backups.
+  fs.rmSync(backupDir, { recursive: true, force: true })
   fs.mkdirSync(backupDir)
   const older = path.join(backupDir, 'xiongmao-2026-01-01.db')
   fs.writeFileSync(older, snapshot)
@@ -73,6 +75,8 @@ test('recover a manuscript from snapshots and preserve unreadable files', async 
     assert.ok(epub.data.includes(Buffer.from('<p>甲</p>\n<p>乙</p>\n<p>丙</p>\n<p>丁&lt;&amp;</p>')))
   })
   db.closeDatabase()
+  fs.rmSync(backupDir, { recursive: true, force: true })
+  fs.mkdirSync(backupDir)
 
   fs.writeFileSync(primary, 'broken primary')
   fs.writeFileSync(older, 'broken backup')

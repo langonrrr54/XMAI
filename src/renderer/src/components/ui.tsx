@@ -15,7 +15,9 @@ export function Modal({
   onClose,
   children,
   footer,
-  width = 'max-w-2xl'
+  width = 'max-w-2xl',
+  toolbar,
+  scrollKey
 }: {
   open: boolean
   title: string
@@ -24,6 +26,10 @@ export function Modal({
   children: ReactNode
   footer?: ReactNode
   width?: string
+  /** 固定在标题下方、不随正文滚动的工具条（例如朗读控制条） */
+  toolbar?: ReactNode
+  /** 内容区滚动容器的标记，供需要滚动定位的内容查找 */
+  scrollKey?: string
 }): ReactNode {
   useEffect(() => {
     if (!open) return
@@ -50,7 +56,10 @@ export function Modal({
             <X size={16} />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        {toolbar}
+        <div data-reader-scroll={scrollKey || undefined} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {children}
+        </div>
         {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line/6 px-5 py-3.5">{footer}</div>}
       </div>
     </div>,

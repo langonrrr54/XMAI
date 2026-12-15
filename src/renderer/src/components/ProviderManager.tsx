@@ -15,7 +15,7 @@ import {
   XCircle,
   Zap
 } from 'lucide-react'
-import type { AppSettings, ModelSettings, ProviderInput, ProviderProfile } from '@shared/types'
+import type { AppSettings, ModelAbilities, ModelSettings, ProviderInput, ProviderProfile } from '@shared/types'
 import { Field, Modal, Spinner } from './ui'
 import { useApp } from '../store/useApp'
 import {
@@ -55,7 +55,8 @@ const toForm = (p: ProviderProfile): ProviderInput => ({
   apiKey: p.apiKey,
   models: { ...EMPTY_MODELS, ...p.models },
   temperature: p.temperature,
-  maxTokens: p.maxTokens,
+  // 软件不再限制模型的输出。保存时一律写 0（不限），以前保存过的数值不再起作用
+  maxTokens: 0,
   extraHeaders: p.extraHeaders,
   preset: p.preset,
   apiFormat: p.apiFormat || 'openai',
@@ -68,7 +69,9 @@ const toModel = (f: ProviderInput): ModelSettings => ({
   apiFormat: f.apiFormat,
   models: f.models,
   temperature: f.temperature,
-  maxTokens: f.maxTokens,
+  // 思考强度按模型各存各的，和各模型的能力一起跟模型放在一起存
+  reasoningEfforts: (f.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts,
+  modelAbilities: (f.models as ProviderInput['models'] & { modelAbilities?: ModelAbilities[] }).modelAbilities,
   concurrency: 1,
   extraHeaders: f.extraHeaders
 })
@@ -79,13 +82,20 @@ function maskKey(k: string): string {
   return `${k.slice(0, 4)}••••${k.slice(-4)}`
 }
 
-/** 模型输入 + 已拉取模型的下拉选择（原生 select，避免 datalist 在 Electron 里不弹出） */
+/**
+ * 模型输入 + 已拉取模型的下拉选择 + 这一个模型的思考强度（原生 select，避免 datalist 在 Electron 里不弹出）。
+ * 思考强度每个模型各选各的：选好模型后，这里直接列这个模型自己报的档
+ */
 function ModelField({
   label,
   hint,
   value,
   placeholder,
   models,
+  efforts = [],
+  defaultEffort = '',
+  effortValue = '',
+  onEffortChange,
   onChange
 }: {
   label: string
@@ -93,6 +103,11 @@ function ModelField({
   value: string
   placeholder?: string
   models: string[]
+  /** 这个模型的思考档（从模型服务读来）；空 = 不思考或还不知道。向量模型这类用不到的格子不传也行 */
+  efforts?: string[]
+  defaultEffort?: string
+  effortValue?: string
+  onEffortChange?: (v: string) => void
   onChange: (v: string) => void
 }): React.ReactNode {
   return (
@@ -120,6 +135,21 @@ function ModelField({
             </option>
           ))}
         </select>
+        <select
+          className="input w-[108px] shrink-0 text-[11px]"
+          value={effortValue}
+          onChange={(e) => onEffortChange?.(e.target.value)}
+          disabled={!onEffortChange}
+          title="思考强度：想得越久答得越稳，也越慢。各模型各设各的"
+        >
+          <option value="">思考·默认</option>
+          {efforts.map((e) => (
+            <option key={e} value={e}>
+              思考·{e}
+              {defaultEffort === e ? '★' : ''}
+            </option>
+          ))}
+        </select>
       </div>
     </Field>
   )
@@ -144,6 +174,8 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
   const [presetNote, setPresetNote] = useState('')
   const [showKey, setShowKey] = useState(false)
   const [models, setModels] = useState<string[]>([])
+  // 各模型的能力（思考档、最大输出），拉取模型列表时得到
+  const [abilities, setAbilities] = useState<ModelAbilities[]>([])
   const [testing, setTesting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; latencyMs?: number } | null>(null)
@@ -223,6 +255,8 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     setForm(base)
     setEditingId(null)
     setModels([])
+    // 新表单不能沿用上一个供应商的模型能力（档位、最大输出），否则思考强度下拉会显示错的档
+    setAbilities([])
     setTestResult(null)
     setShowKey(false)
     setCatalogOpen(false)
@@ -233,8 +267,9 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     setForm(toForm(p))
     setEditingId(p.id)
     setPresetNote('')
-    // 编辑时直接带出上次拉取的模型列表，不用重新点「拉取」
+    // 编辑时直接带出上次拉取的模型列表和各模型的能力，不用重新点「拉取」
     setModels(p.fetchedModels || [])
+    setAbilities(p.models.modelAbilities || [])
     setTestResult(null)
     setShowKey(false)
     setFormOpen(true)
@@ -253,7 +288,6 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
         apiFormat: form.apiFormat,
         models: form.models,
         temperature: form.temperature,
-        maxTokens: form.maxTokens,
         concurrency: 1,
         extraHeaders: form.extraHeaders
       })
@@ -303,8 +337,10 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
       const r = await window.api.settings.test(toModel(form))
       setTestResult(r)
       if (r.ok && r.models) {
-        setModels(r.models)
-        patchForm({ fetchedModels: r.models })
+        // r.models 是每个模型的能力（名字、思考档、最大输出）
+        setAbilities(r.models)
+        setModels(r.models.map((m) => m.id))
+        patchForm({ fetchedModels: r.models.map((m) => m.id), models: { ...form.models, modelAbilities: r.models } })
       }
       toast(r.ok ? 'success' : 'error', r.message)
     } catch (err) {
@@ -318,8 +354,10 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     try {
       // 已保存的供应商把 id 一起传过去：主进程拉取成功后直接写库，下次打开表单即可选用
       const list = await window.api.settings.models({ ...toModel(form), providerId: editingId || undefined } as never)
-      setModels(list)
-      patchForm({ fetchedModels: list })
+      // 每个模型的能力（思考档、最大输出）也一起拿到，存进表单：请求时照它用
+      setAbilities(list)
+      setModels(list.map((m) => m.id))
+      patchForm({ fetchedModels: list.map((m) => m.id), models: { ...form.models, modelAbilities: list } })
       toast('success', `获取到 ${list.length} 个模型`)
     } catch (err) {
       toast('error', `获取模型失败：${(err as Error).message}`)
@@ -333,6 +371,27 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     return catOk && qOk
   })
   const showCustom = (category === '全部' || category === '自定义') && (!q || '自定义'.includes(q) || 'custom'.includes(q))
+
+  // 思考强度按模型各取各的（form.models.reasoningEfforts，key 是模型名）
+  const effortsOf = (m: string): { efforts: string[]; defaultEffort: string; value: string } => {
+    const a = abilities.find((x) => x.id === m)
+    return {
+      efforts: a?.efforts || [],
+      defaultEffort: a?.defaultEffort || '',
+      value: ((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {})[m] || ''
+    }
+  }
+  const patchEffort = (m: string, v: string): void => {
+    const cur = { ...((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}) }
+    if (v) cur[m] = v
+    else delete cur[m]
+    patchForm({ models: { ...form.models, reasoningEfforts: cur } })
+  }
+  // 直接铺给 ModelField 的思考强度属性：这个模型的档、默认档、当前选的档
+  const effortProps = (m: string): { efforts: string[]; defaultEffort: string; effortValue: string; onEffortChange: (v: string) => void } => {
+    const { efforts, defaultEffort, value } = effortsOf(m)
+    return { efforts, defaultEffort, effortValue: value, onEffortChange: (v) => patchEffort(m, v) }
+  }
 
   return (
     <section className="panel mt-5 p-5">
@@ -624,6 +683,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.default}
               placeholder="必填，例如 deepseek-chat"
               models={models}
+              {...effortProps(form.models.default)}
               onChange={(v) => patchModelRole('default', v)}
             />
             <ModelField
@@ -631,6 +691,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.planner}
               placeholder="留空则用默认模型"
               models={models}
+              {...effortProps(form.models.planner)}
               onChange={(v) => patchModelRole('planner', v)}
             />
             <ModelField
@@ -638,6 +699,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.writer}
               placeholder="留空则用默认模型"
               models={models}
+              {...effortProps(form.models.writer)}
               onChange={(v) => patchModelRole('writer', v)}
             />
             <ModelField
@@ -645,6 +707,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.summarizer}
               placeholder="留空则用默认模型"
               models={models}
+              {...effortProps(form.models.summarizer)}
               onChange={(v) => patchModelRole('summarizer', v)}
             />
             <ModelField
@@ -652,13 +715,14 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.judge}
               placeholder="留空则用默认模型"
               models={models}
+              {...effortProps(form.models.judge)}
               onChange={(v) => patchModelRole('judge', v)}
             />
             <ModelField
-              label="向量模型"
-              hint="留空则使用本地哈希向量（中文召回较弱）；填了会走语义检索"
+              label="向量模型（可不填）"
+              hint="不填也能正常写作：软件会用自带的方式在书里查找相关情节。只有你的服务商提供专门的向量模型时才需要填"
               value={form.models.embedding}
-              placeholder="可选，例如 text-embedding-3-small"
+              placeholder="不用填，除非服务商明确提供向量模型"
               models={models}
               onChange={(v) => patchModelRole('embedding', v)}
             />
@@ -676,17 +740,9 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                 </span>
               )}
             </div>
-            <ModelField
-              label="绘图模型"
-              hint="留空则使用本地封面模板"
-              value={form.models.image}
-              placeholder="可选"
-              models={models}
-              onChange={(v) => patchModelRole('image', v)}
-            />
           </div>
 
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-2">
             <Field label="温度" hint="0.7~0.95 更像网文">
               <input
                 type="number"
@@ -697,28 +753,6 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
                 value={form.temperature}
                 onChange={(e) => patchForm({ temperature: Number(e.target.value) })}
               />
-            </Field>
-            <Field label="单次最大输出 tokens" hint="0 = 自动：不设上限，模型支持多少就输出多少">
-              <div className="flex items-center gap-3">
-                <select
-                  className="input w-36"
-                  value={form.maxTokens > 0 ? 'manual' : 'auto'}
-                  onChange={(e) => patchForm({ maxTokens: e.target.value === 'auto' ? 0 : 8192 })}
-                >
-                  <option value="auto">自动（推荐）</option>
-                  <option value="manual">手动设置</option>
-                </select>
-                {form.maxTokens > 0 && (
-                  <input
-                    type="number"
-                    min={256}
-                    step={256}
-                    className="input w-28"
-                    value={form.maxTokens}
-                    onChange={(e) => patchForm({ maxTokens: Math.max(0, Number(e.target.value) || 0) })}
-                  />
-                )}
-              </div>
             </Field>
             <Field label="额外请求头（JSON）">
               <input

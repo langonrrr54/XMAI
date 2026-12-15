@@ -19,12 +19,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
       image: ''
     },
     temperature: 0.85,
-    maxTokens: 8192,
+    /** 思考强度：按模型各设各的（key 是模型名），没设的模型跟随模型默认 */
+    reasoningEfforts: {},
     concurrency: 1,
     extraHeaders: ''
   },
   fanqie: {
     writerUrl: 'https://fanqienovel.com/main/writer/',
+    /** 作者笔名。封面和发布时使用，需要和番茄后台注册的笔名一致 */
+    penName: '',
     autoPublish: false,
     useApiReplay: true,
     publishDelayMs: 1500
@@ -32,6 +35,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   writing: {
     autoReview: true,
     consistencyCheck: true,
+    /** 写完后自动去 AI 味 */
+    autoDeAi: true,
     /** 上下文预算；0 表示由软件按书的篇幅自动决定 */
     contextBudget: 0
   },
@@ -72,9 +77,12 @@ export function loadSettings(): AppSettings {
       merged.model = {
         baseUrl: p.baseUrl,
         apiKey: p.apiKey,
+        apiFormat: p.apiFormat || 'openai',
+        // models 那个 JSON 里除了模型分工，还存着各模型的思考强度和各模型的能力
         models: { ...merged.model.models, ...p.models },
         temperature: p.temperature,
-        maxTokens: p.maxTokens,
+        reasoningEfforts: p.models.reasoningEfforts || {},
+        modelAbilities: p.models.modelAbilities,
         concurrency: merged.model.concurrency,
         extraHeaders: p.extraHeaders
       }

@@ -1,0 +1,184 @@
+// Run with node --test tests/review-pass.cjs (Node 22.15+).
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const http = require('node:http')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { registerHooks } = require('node:module')
+const { pathToFileURL } = require('node:url')
+
+// The end-of-run review pass. It used to mark a chapter as reviewed even when the review had just found
+// problems in it. Runs the real code against a local stub model.
+const hooks = registerHooks({
+  resolve(name, context, next) {
+    if (name === 'electron') return { url: 'data:text/javascript,export const app={getAppPath:()=>process.cwd()},safeStorage={}', shortCircuit: true }
+    if (name.startsWith('.') && context.parentURL?.endsWith('.ts') && !path.extname(name)) return next(`${name}.ts`, context)
+    return next(name)
+  }
+})
+const load = (rel) => import(pathToFileURL(path.resolve(__dirname, '..', rel)).href)
+
+const reply = (res, status, body) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+const chatOk = (content) => ({ choices: [{ message: { content } }] })
+const ISSUE = {
+  type: 'logic',
+  severity: 'high',
+  description: '时刻对不上：22:59 到 23:41 是 42 分钟，正文却说九十五分钟',
+  evidence: '正好九十五分钟',
+  suggestion: '改成四十二分钟'
+}
+const CLEAN = JSON.stringify({ issues: [], score: 90 })
+
+/** Stub model. Review and fixing both go to the judge model; a fix request asks for the places to change. */
+function startStub() {
+  const state = { review: 'issues', cleanAfterFix: false, judgeCalls: 0, fixCalls: 0, fixFails: false }
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {}
+      const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+      const isFix = /指出.*修改的地方|original.*replacement/.test(system)
+      if (body.model === 'stub-judge' && isFix) {
+        state.fixCalls++
+        if (state.fixFails) return reply(res, 500, { error: { message: 'stub failure' } })
+        // A fix is a list of exact replacements. Change the number of boxes in the chapter's first sentence.
+        const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
+        const first = /【正文】\n([\s\S]*?)。/.exec(user)?.[1] + '。' || ''
+        return reply(res, 200, chatOk(JSON.stringify({ edits: [{ original: first, replacement: first.replace('一百二十', '一百三十') }] })))
+      }
+      if (body.model === 'stub-judge') {
+        state.judgeCalls++
+        // With cleanAfterFix, the review of the fixed text comes back clean.
+        if (state.cleanAfterFix && state.fixCalls > 0) return reply(res, 200, chatOk(CLEAN))
+        return reply(res, 200, chatOk(state.review === 'issues' ? JSON.stringify({ issues: [ISSUE], score: 60 }) : CLEAN))
+      }
+      reply(res, 500, { error: { message: 'stub failure' } })
+    })
+  })
+  return new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, state, base: `http://127.0.0.1:${server.address().port}` })))
+}
+
+async function setup(t, stub) {
+  const db = await load('src/main/db/database.ts')
+  const { saveSettings } = await load('src/main/settings.ts')
+  const R = await load('src/main/db/repo.ts')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-reviewpass-'))
+  const prior = process.env.XM_DATA_DIR
+  process.env.XM_DATA_DIR = dir
+  t.after(() => {
+    db.closeDatabase()
+    if (prior === undefined) delete process.env.XM_DATA_DIR
+    else process.env.XM_DATA_DIR = prior
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  await db.initDatabase()
+  saveSettings({
+    model: { baseUrl: stub.base, apiKey: 'test-key', models: { default: 'stub', judge: 'stub-judge', writer: 'stub-writer', embedding: '' } },
+    writing: { autoReview: true, consistencyCheck: true, autoDeAi: false }
+  })
+  const book = R.bookRepo.create({ id: 'book', title: '补审测试', workType: 'novel', genre: '都市', synopsis: '', tags: [], targetChapters: 5, wordsPerChapter: 1000, status: 'writing' })
+  // A chapter whose sentences all differ, so a fix can quote one sentence and change exactly that one.
+  const sentences = Array.from({ length: 30 }, (_, i) => `沈一舟数了数箱子，这是第${i + 1}次清点，一共一百二十箱。`)
+  const original = sentences.join('')
+  R.chapterRepo.upsert({ bookId: 'book', chapterNo: 1, title: '第一章', outline: '', content: original, status: 'drafted', summary: '第一段摘要' })
+  return { db, ...R, book, original }
+}
+
+const reviewed = (R, no) => (R.chapterRepo.getByNo('book', no).reviewDoneAt || 0) > 0
+
+/** Run the end-of-run review pass the way the writing flow does. */
+async function runPass() {
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  return writingRunner.retryPendingReviews('book')
+}
+
+test('a problem found by the end-of-run review is fixed, and only then is the chapter marked as reviewed', async (t) => {
+  const stub = await startStub()
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  // First review finds the problem; the review of the fixed text is clean.
+  stub.state.review = 'issues'
+  let fixed = false
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  writingRunner.on('event', (e) => {
+    if (e.type === 'log' && e.message.includes('自动修稿')) fixed = true
+  })
+  // The stand-in model answers "clean" to a review once the chapter has been fixed, so the second review passes.
+  stub.state.cleanAfterFix = true
+
+  await runPass()
+
+  const chapter = R.chapterRepo.getByNo('book', 1)
+  assert.ok(fixed, 'the chapter was fixed')
+  assert.equal(stub.state.fixCalls, 1, 'the chapter is fixed once')
+  assert.notEqual(chapter.content, R.original, 'the chapter holds the fixed text')
+  assert.ok(reviewed(R, 1), 'after the fix and a clean second review, the chapter is marked as reviewed')
+})
+
+test('a problem that cannot be fixed leaves the chapter marked as needing review', async (t) => {
+  const stub = await startStub()
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  stub.state.review = 'issues'
+  stub.state.fixFails = true
+
+  await runPass()
+
+  const chapter = R.chapterRepo.getByNo('book', 1)
+  // A failed request is retried a few times, so more than one call is normal; what matters is that
+  // the chapter is not rewritten again and again.
+  assert.ok(stub.state.fixCalls >= 1, 'a fix was attempted')
+  assert.ok(stub.state.fixCalls <= 3, 'the fix is not attempted over and over')
+  assert.equal(chapter.content, R.original, 'the original text is kept')
+  assert.equal(reviewed(R, 1), false, 'the chapter is NOT marked as reviewed while a problem is still in it')
+})
+
+test('a chapter whose review is clean from the start is simply marked as reviewed', async (t) => {
+  const stub = await startStub()
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  stub.state.review = 'clean'
+
+  await runPass()
+
+  assert.ok(reviewed(R, 1))
+  assert.equal(stub.state.fixCalls, 0, 'nothing is rewritten when there is nothing to fix')
+})
+
+test('the review is given the lines with times and numbers from the earlier chapters', async (t) => {
+  const stub = await startStub()
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  R.chapterRepo.upsert({ bookId: 'book', chapterNo: 2, title: '第二章', outline: '', content: '正文'.repeat(50), status: 'drafted' })
+  R.chapterRepo.upsert({
+    bookId: 'book',
+    chapterNo: 1,
+    title: '第一章',
+    outline: '',
+    content: '她想起那天的雨。\n接缝在下午两点三十二分到四点零七分。\n他没说话。\n工牌上印着117。\n一句没有任何数字的话。',
+    status: 'drafted',
+    summary: '她做了一次扫描。'
+  })
+  const { buildChapterContext } = await load('src/main/memory/context.ts')
+  const pack = await buildChapterContext({ book: R.book, chapterNo: 2, chapterTitle: '第二章', outline: '', beats: [] })
+  const material = pack.factsDigest
+  assert.ok(material.includes('两点三十二分'), 'the exact times from the previous chapter are in the review material')
+  assert.ok(material.includes('117'), 'numbers from the previous chapter are in the review material')
+  assert.ok(!material.includes('一句没有任何数字的话'), 'lines without times or numbers are left out')
+})
+
+test('the review instructions ask for times, durations and amounts to be worked out', async () => {
+  const P = await load('src/main/llm/prompts.ts')
+  const text = P.reviewSystem('novel', 5)
+  assert.match(text, /时刻、时长、数量/)
+  assert.match(text, /42 分钟/)
+})
+
+test.after(() => {
+  hooks.deregister()
+})

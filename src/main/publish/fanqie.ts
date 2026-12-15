@@ -34,12 +34,7 @@ export interface RawCapture {
 
 class FanqieService {
   private win: BrowserWindow | null = null
-  private parent: BrowserWindow | null = null
   private injectedFor = new Set<number>()
-
-  setParent(w: BrowserWindow): void {
-    this.parent = w
-  }
 
   private getSession(): Electron.Session {
     return session.fromPartition(PARTITION)
@@ -54,12 +49,13 @@ class FanqieService {
       return this.win
     }
     const url = loadSettings().fanqie.writerUrl || `${ORIGIN}/main/writer/`
+    // 不设 parent：Windows 上带父窗口的子窗口是模态的，后台窗口开着时主窗口就点不了，
+    // 必须先关掉后台窗口。发布时要一边看后台一边操作软件，所以让它是独立的窗口
     this.win = new BrowserWindow({
       width: 1320,
       height: 900,
       show: false,
       title: '番茄作家后台（内置）',
-      parent: this.parent || undefined,
       autoHideMenuBar: true,
       backgroundColor: '#111318',
       webPreferences: {

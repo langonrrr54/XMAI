@@ -25,6 +25,19 @@ export default function LibraryPage(): React.ReactNode {
   const [confirmDelete, setConfirmDelete] = useState<Book | null>(null)
   const [loading, setLoading] = useState(true)
   const menuRef = useRef<HTMLDivElement>(null)
+  // 从题材热度页点"写这个"过来：带着选好的题材和受众打开新建书窗口。
+  // 按请求的编号记下已经处理过的那一次：同一个请求不会处理两遍，连点两次也各算各的
+  const newBookRequest = useApp((s) => s.newBookRequest)
+  const [handled, setHandled] = useState(0)
+  const [preset, setPreset] = useState<{ genre: string; audience: string } | null>(null)
+
+  useEffect(() => {
+    if (!newBookRequest || newBookRequest.seq === handled) return
+    setHandled(newBookRequest.seq)
+    setPreset({ genre: newBookRequest.genre, audience: newBookRequest.audience })
+    setTab('novel')
+    setWizard('novel')
+  }, [newBookRequest, handled])
 
   useEffect(() => {
     let alive = true
@@ -259,7 +272,7 @@ export default function LibraryPage(): React.ReactNode {
         </div>
       )}
 
-      <NewBookWizard open={!!wizard} workType={wizard || 'novel'} onClose={() => setWizard(null)} />
+      <NewBookWizard open={!!wizard} workType={wizard || 'novel'} onClose={() => setWizard(null)} presetGenre={preset?.genre} presetAudience={preset?.audience} />
 
       <Modal
         open={!!confirmDelete}

@@ -221,7 +221,7 @@ export async function suggestFanqieTags(book: Book): Promise<FanqieTagPick> {
         { role: 'system', content: system },
         { role: 'user', content: materials }
       ],
-      { purpose: 'planner', temperature: 0.2, maxTokens: 700, json: true, timeoutMs: 60000, retries: 2 }
+      { purpose: 'planner', temperature: 0.2,  json: true, timeoutMs: 60000, retries: 2 }
     )
     const raw = extractJson<Partial<FanqieTagPick>>(res.content)
     const pick = normalizeTagPick(raw, mode)

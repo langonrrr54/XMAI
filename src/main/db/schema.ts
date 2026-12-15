@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 13
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -70,7 +70,9 @@ CREATE TABLE IF NOT EXISTS bible_entries (
   importance INTEGER NOT NULL DEFAULT 3,
   locked INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
-  last_chapter_no INTEGER NOT NULL DEFAULT 0
+  last_chapter_no INTEGER NOT NULL DEFAULT 0,
+  /** 最后一次在正文里出场的章号。写完每一章后更新，用来判断这条档案信息是否仍然有效 */
+  last_seen_chapter_no INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bible_book_kind ON bible_entries(book_id, kind);
 
@@ -128,8 +130,34 @@ CREATE TABLE IF NOT EXISTS memories (
   kind TEXT NOT NULL DEFAULT 'fact',
   content TEXT NOT NULL,
   importance INTEGER NOT NULL DEFAULT 3,
+  /** 这条记忆出自哪一章（事实用）。同一章重新写摘要时按它来替换，0 表示不知道 */
+  chapter_no INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+
+/**
+ * 审校发现的问题，一条一行。
+ * 审校模型对同一章每次的结论不完全一样：这一次发现的问题，下一次可能不再提。
+ * 单独记下来之后，每一次审校都先逐条复核上次留下的问题，没解决的继续算问题，
+ * 不会因为下一次没再提就悄悄消失。用户也可以手动标为已处理。
+ */
+CREATE TABLE IF NOT EXISTS review_issues (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  chapter_no INTEGER NOT NULL,
+  type TEXT NOT NULL DEFAULT 'logic',
+  severity TEXT NOT NULL DEFAULT 'medium',
+  description TEXT NOT NULL,
+  /** open：还没解决；closed：审校复核后关掉的，审校以后又报它会重新打开；resolved：用户手动标为已处理 */
+  status TEXT NOT NULL DEFAULT 'open',
+  /** 发现这个问题时正文的样子（长度和指纹）。正文没改过，问题不可能自己消失 */
+  content_sig TEXT NOT NULL DEFAULT '',
+  /** 这个问题最近一次被确认仍然存在时的正文指纹 */
+  last_seen_sig TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_issues_book ON review_issues(book_id, chapter_no, status);
 
 CREATE TABLE IF NOT EXISTS publish_jobs (
   id TEXT PRIMARY KEY,

@@ -112,10 +112,11 @@ test('anthropic format: native endpoint, headers, body and response parsing', as
   assert.equal(req.body.system, '你是助手', 'system prompt must be a top-level field')
   assert.equal(req.body.messages.length, 1)
   assert.equal(req.body.messages[0].role, 'user')
-  assert.equal(req.body.max_tokens, 4096, 'auto (0) falls back to a sane request default')
+  // Anthropic 要求必须给 max_tokens。模型能力没报过最大输出时给一个大数
+  assert.ok(req.body.max_tokens >= 32000, 'Anthropic requests carry a max_tokens the interface requires')
 
   const list = await C.listModels(settings)
-  assert.deepEqual(list, ['claude-x', 'claude-y'])
+  assert.deepEqual(list.map((m) => m.id), ['claude-x', 'claude-y'])
   assert.equal(stub.seen[1].url, '/v1/models')
 })
 
@@ -128,7 +129,6 @@ test('openai format keeps working, and the bearer header is used', async (t) => 
     apiKey: 'sk-test',
     models: { default: 'gpt-a', planner: '', writer: '', summarizer: '', judge: '', embedding: '', image: '' },
     temperature: 0.7,
-    maxTokens: 0,
     concurrency: 1,
     extraHeaders: ''
   }
@@ -136,10 +136,11 @@ test('openai format keeps working, and the bearer header is used', async (t) => 
   assert.equal(res.content, '你好，来自兼容层。')
   assert.equal(stub.seen[0].url, '/v1/chat/completions')
   assert.equal(stub.seen[0].headers.authorization, 'Bearer sk-test')
-  assert.equal(stub.seen[0].body.max_tokens, 4096)
+  // 软件不限制模型输出：请求里不带输出上限
+  assert.equal(stub.seen[0].body.max_tokens, undefined)
 })
 
-test('maxTokens: 0 means auto (no cap), a positive value still caps', async (t) => {
+test('no output limit is sent; a model that reports one gets its own limit and effort', async (t) => {
   const stub = await startStub()
   t.after(() => new Promise((r) => stub.server.close(r)))
   const C = await load('src/main/llm/client.ts')
@@ -151,12 +152,26 @@ test('maxTokens: 0 means auto (no cap), a positive value still caps', async (t) 
     concurrency: 1,
     extraHeaders: ''
   }
-  // Auto: the caller asks for a big budget and nothing caps it.
-  await C.chat({ ...base, maxTokens: 0 }, [{ role: 'user', content: 'hi' }], { maxTokens: 60000 })
-  assert.equal(stub.seen[0].body.max_tokens, 60000, 'auto must not cap the requested budget')
-  // Manual: a configured 4096 caps a 60000 request.
-  await C.chat({ ...base, maxTokens: 4096 }, [{ role: 'user', content: 'hi' }], { maxTokens: 60000 })
-  assert.equal(stub.seen[1].body.max_tokens, 4096, 'a manual value still caps')
+  // 软件不限制模型输出：请求里不带输出上限，也没选思考强度时也不带思考档
+  await C.chat(base, [{ role: 'user', content: 'hi' }])
+  assert.equal(stub.seen[0].body.max_tokens, undefined, 'no output limit is sent')
+  assert.equal(stub.seen[0].body.reasoning_effort, undefined, 'no effort is sent when none is chosen')
+  // 模型能力报了最大输出、也选了思考强度：请求带这个模型自己的上限和选的档
+  // 思考强度按模型各设各的（reasoningEfforts，key 是模型名）
+  const withAbility = {
+    ...base,
+    modelAbilities: [{ id: 'gpt-a', maxOutputTokens: 64000, efforts: ['low', 'high'], defaultEffort: 'high' }],
+    reasoningEfforts: { 'gpt-a': 'low' }
+  }
+  await C.chat(withAbility, [{ role: 'user', content: 'hi' }])
+  assert.equal(stub.seen[1].body.max_tokens, 64000, "the model's own maximum output is sent")
+  assert.equal(stub.seen[1].body.reasoning_effort, 'low', 'the chosen effort is sent')
+  // 选的档这个模型不支持：不传，让模型按它自己的默认来
+  await C.chat({ ...withAbility, reasoningEfforts: { 'gpt-a': 'max' } }, [{ role: 'user', content: 'hi' }])
+  assert.equal(stub.seen[2].body.reasoning_effort, undefined, 'an effort the model does not offer is not sent')
+  // 给别的模型设的档，不影响这个模型：每个模型只取自己的
+  await C.chat({ ...withAbility, reasoningEfforts: { 'gpt-b': 'low' } }, [{ role: 'user', content: 'hi' }])
+  assert.equal(stub.seen[3].body.reasoning_effort, undefined, "another model's effort does not leak into this model's request")
 })
 
 test('the fetched model list is stored on the provider and comes back on read', async (t) => {
@@ -191,24 +206,30 @@ test('the fetched model list is stored on the provider and comes back on read', 
   assert.deepEqual(lp.fetchedModels, [])
 })
 
-test('providerToModel carries the api format and auto maxTokens into the runtime settings', async (t) => {
+test('providerToModel carries the api format, the per-model efforts and the model abilities into the runtime settings', async (t) => {
   const { R, saveSettings } = await setup(t)
+  // 思考强度按模型各存各的（models 那个 JSON 里），跟模型分工、各模型的能力放在一起
+  const abilities = [
+    { id: 'claude-x', maxOutputTokens: 128000, efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+    { id: 'claude-y', maxOutputTokens: 64000, efforts: [], defaultEffort: '' }
+  ]
   const id = R.providerRepo.create({
     name: '格式供应商',
     baseUrl: 'https://api.anthropic.com',
     apiKey: 'k',
-    models: { default: 'claude-x', planner: '', writer: '', summarizer: '', judge: '', embedding: '', image: '' },
+    models: { default: 'claude-x', planner: '', writer: 'claude-x', summarizer: '', judge: 'claude-x', embedding: '', image: '', reasoningEfforts: { 'claude-x': 'low' }, modelAbilities: abilities },
     temperature: 0.8,
     maxTokens: 0,
     extraHeaders: '',
     preset: 'custom',
     apiFormat: 'anthropic',
-    fetchedModels: []
+    fetchedModels: ['claude-x', 'claude-y']
   })
   const { providerToModel } = await load('src/main/providers.ts')
   const model = providerToModel(R.providerRepo.get(id))
   assert.equal(model.apiFormat, 'anthropic')
-  assert.equal(model.maxTokens, 0)
+  assert.deepEqual(model.reasoningEfforts, { 'claude-x': 'low' }, 'the per-model efforts are carried into the runtime settings')
+  assert.deepEqual(model.modelAbilities, abilities, 'the model abilities are carried into the runtime settings')
   saveSettings({ model })
   void id
 })

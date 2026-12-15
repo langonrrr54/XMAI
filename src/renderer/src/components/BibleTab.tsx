@@ -174,7 +174,11 @@ export default function BibleTab({ book, onChanged }: { book: Book; onChanged: (
                     </div>
                   )}
                   <div className="mt-2 text-[10px] text-fg/20">
-                    更新至第 {e.lastChapterNo || 0} 章 · {fmtTime(e.updatedAt)}
+                    {(e.lastSeenChapterNo || 0) > 0
+                      ? `最近出现在第 ${e.lastSeenChapterNo} 章`
+                      : '写作时还没有出现过'}
+                    {(e.lastChapterNo || 0) > 0 ? ` · 档案更新于第 ${e.lastChapterNo} 章 · ` : ' · '}
+                    {fmtTime(e.updatedAt)}
                   </div>
                 </div>
                 <div className="flex shrink-0 gap-1 opacity-0 transition group-hover:opacity-100">

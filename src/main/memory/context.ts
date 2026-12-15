@@ -10,7 +10,7 @@
  *   L5 上一章结尾原文（语感与衔接）
  *   L6 未回收伏笔台账 + 本章细纲
  */
-import type { Book, Chapter } from '@shared/types'
+import type { BibleEntry, Book, Chapter } from '@shared/types'
 import { estimateTokens } from '../llm/client'
 import { bibleRepo, chapterRepo, foreshadowRepo, memoryRepo, volumeSummaryRepo } from '../db/repo'
 import { loadSettings } from '../settings'
@@ -83,9 +83,10 @@ export async function buildChapterContext(input: {
     .filter((c) => c.summary.trim() || c.content.trim())
   const prev = chapterRepo.getByNo(book.id, chapterNo - 1)
 
-  // 写之前对齐索引：配置变了就自动重建，用户不必记得点按钮
+  // 写之前对齐索引：配置变了就自动重建，用户不必记得点按钮。
+  // 缺失的条目不在这一步补建（启动时会在后台补齐），否则几千章的书要让用户等十几秒才开始写
   try {
-    await ensureIndexFresh(book.id)
+    await ensureIndexFresh(book.id, { fillMissing: false })
   } catch (err) {
     console.warn('[memory] 索引对齐失败，继续用现有索引', err)
   }
@@ -149,7 +150,10 @@ export async function buildChapterContext(input: {
       .slice(0, entityLimit)
       .map((e) => {
         const state = Object.keys(e.state || {}).length ? `｜状态：${JSON.stringify(e.state)}` : ''
-        return `【${e.name}｜${e.kind}】${e.content}${state}（更新至第${e.lastChapterNo || 0}章）`
+        // 写给 AI 的是"最近一次出现在第几章"：一条档案可能很久没有变化，但人物一直在出场，
+        // 只写"更新于第几章"会让它以为这条信息已经很旧
+        const seen = e.lastSeenChapterNo || e.lastChapterNo || 0
+        return `【${e.name}｜${e.kind}】${e.content}${state}（最近出现在第${seen}章）`
       })
       .join('\n'),
     Math.min(cap(usable, 3500), usable * 0.22)
@@ -165,11 +169,17 @@ export async function buildChapterContext(input: {
   })
 
   // L2 全书卷级摘要
-  // 卷很多时这块会被截断。离当前越近的剧情越不能丢，所以最近的卷排在最前面，
-  // 被截掉的只会是最早的卷。
+  // 卷很多时（几千章的书有几十卷），如果每卷都放完整摘要，最早的卷会被整卷截掉。
+  // 改成两级：每一卷都有一行简短概要，全书脉络始终完整；离得近的卷再附上完整摘要。
   const volumesByRecency = [...volumes].sort((a, b) => b.volumeNo - a.volumeNo)
-  const volumeLines = volumesByRecency.map((v) => `第${v.volumeNo}卷：${v.content}`)
-  push('全书前情（分卷摘要）', volumeLines.join('\n\n'), Math.min(cap(usable, 3000), usable * 0.15))
+  const briefPerVolume = Math.max(60, Math.min(120, Math.floor((usable * 0.05) / Math.max(1, volumesByRecency.length))))
+  const briefLines = volumesByRecency.map((v) => cut(`第${v.volumeNo}卷：${v.content}`, briefPerVolume))
+  const detailFor = Math.min(volumesByRecency.length, Math.max(2, Math.round(volumesByRecency.length * 0.2)))
+  const detailLines = volumesByRecency.slice(0, detailFor).map((v) => `第${v.volumeNo}卷：${v.content}`)
+  push('全书前情（分卷概要）', briefLines.join('\n'), Math.min(cap(usable, 3000), usable * 0.1))
+  if (detailLines.length) {
+    push('近期各卷详情', detailLines.join('\n\n'), Math.min(cap(usable, 3000), usable * 0.12))
+  }
 
   // L2.5 既定事实（由各章摘要抽取，不可违背）
   // 去重后按时间取，避免旧的关键事实被新事实挤出上下文
@@ -208,7 +218,9 @@ export async function buildChapterContext(input: {
     const due = f.resolveByChapterNo > 0 ? '计划第' + f.resolveByChapterNo + '章前回收' : '未定回收章'
     const flag = isOverdue ? '【逾期未回收，本章必须处理或明确交代】' : ''
     const kind = f.kind ? f.kind + '伏笔' : '伏笔'
-    return flag + kind + '「' + f.name + '」（第' + f.plantedChapterNo + '章埋下，' + due + '）：' + f.note
+    // 备注如果只是"第N章埋下"，就是重复信息，前面已经写了埋下的章号
+    const note = f.note && f.note.trim() && f.note.trim() !== `第${f.plantedChapterNo}章埋下` ? '：' + f.note.trim() : ''
+    return flag + kind + '「' + f.name + '」（第' + f.plantedChapterNo + '章埋下，' + due + '）' + note
   })
   push('待回收伏笔', fsLines.join('\n'), Math.min(cap(usable, 1400), usable * 0.06))
 
@@ -225,7 +237,8 @@ export async function buildChapterContext(input: {
   const DROP_ORDER = [
     '相关往事（长程检索）',
     '既定事实',
-    '全书前情（分卷摘要）',
+    '近期各卷详情',
+    '全书前情（分卷概要）',
     '人物与势力档案（含最新状态）',
     '最近章节脉络',
     '上一章结尾（衔接）'
@@ -248,29 +261,49 @@ export async function buildChapterContext(input: {
 
   // 审校用的事实清单：给总长上限，避免设定多了之后把上下文撑爆
   const FACTS_DIGEST_MAX = 1800
+  // 补审以前的章节时，设定档案里是书"现在"的状态，包含这一章之后才发生的情节。
+  // 拿它来对照，审校会用后面的剧情挑前面章节的错（例如说第 2 章"缺少"第 3 章才有的情节）。
+  // 所以只带上在这一章之前就已经记下的设定
+  const before = orderedEntities.filter((e) => (e.lastChapterNo || 0) <= chapterNo)
   const factsDigest = cut(
     [
       hard.map((b) => `- ${b.name}：${b.content}`).join('\n'),
-      orderedEntities
+      before
         .slice(0, 12)
         .map(
           (e) =>
             `- ${e.name}：${e.content}${Object.keys(e.state || {}).length ? `｜状态 ${JSON.stringify(e.state)}` : ''}`
         )
         .join('\n'),
-      recentOrdered.slice(0, 5).map((c) => `- 第${c.chapterNo}章：${c.summary}`).join('\n'),
-      openFs.length ? `- 待回收伏笔：${openFs.map((f) => f.name).join('、')}` : ''
+      // 摘要是这一章写完后生成的，所以只取待审章之前的章节
+      recentOrdered.filter((c) => c.chapterNo < chapterNo).slice(0, 5).map((c) => `- 第${c.chapterNo}章：${c.summary}`).join('\n'),
+      openFs.filter((f) => f.plantedChapterNo < chapterNo).length
+        ? `- 待回收伏笔：${openFs.filter((f) => f.plantedChapterNo < chapterNo).map((f) => f.name).join('、')}`
+        : ''
     ]
       .filter(Boolean)
       .join('\n'),
     FACTS_DIGEST_MAX
   )
 
+  // 审校还要核对时刻、时长、数量这类要算一算才能发现对不上的细节。
+  // 摘要里通常不保留具体数字，所以把前面几章正文里带时间、日期、数字的句子原文交给审校
+  const NUMERIC_LINE = /\d|[一二两三四五六七八九十百千]+(年|月|日|号|点|分|秒|分钟|小时|天|岁|个|只|条|块|元|倍)|分钟|小时|秒/
+  const numericLines: string[] = []
+  for (const c of chapterRepo.ranges(book.id, Math.max(1, chapterNo - 4), chapterNo - 1).reverse()) {
+    if (!c.content) continue
+    const lines = c.content.split(/\n/).filter((l) => l.trim().length <= 80 && NUMERIC_LINE.test(l))
+    if (lines.length) numericLines.push(`第${c.chapterNo}章：${lines.slice(0, 12).join(' ')}`)
+  }
+  const numbersDigest = cut(numericLines.join('\n'), 1200)
+  // 带数字的句子并入事实清单：所有调用审校的地方拿到的都是同一份完整材料
+  const factsForReview = numbersDigest ? `${factsDigest}\n【前面章节正文里带时间、日期、数字的句子（请逐一核对本章的数字是否与它们对得上）】\n${numbersDigest}` : factsDigest
+
   return {
     blocks,
     estimatedTokens: blocks.reduce((s, b) => s + b.tokens, 0),
     hits,
-    factsDigest
+    factsDigest: factsForReview
   }
 }
 
@@ -282,6 +315,23 @@ export function buildOutlineDigest(book: Book, upToChapter: number): string {
   if (volumes.length) {
     parts.push('【分卷摘要】')
     for (const v of volumes.slice(-6)) parts.push(`第${v.volumeNo}卷：${cut(v.content, 500)}`)
+  }
+  // 主要人物和重要物品现在的情况。规划后面几章时要知道谁已经不在了、东西在谁手上，
+  // 否则一个几十章没出场的角色可能被安排重新上场。
+  // 人物和势力全部列出（按最近出场排序）；物品和地点只列重要的或最近出场的，避免次要道具占满篇幅
+  const entries = bibleRepo.list(book.id)
+  const byRecency = (a: BibleEntry, b: BibleEntry): number => (b.lastChapterNo || 0) - (a.lastChapterNo || 0)
+  const people = entries.filter((b) => b.kind === 'character' || b.kind === 'faction').sort(byRecency)
+  const things = entries
+    .filter((b) => (b.kind === 'item' || b.kind === 'location') && (b.importance >= 4 || (b.lastChapterNo || 0) > upToChapter - 30))
+    .sort(byRecency)
+  const cast = [...people, ...things].slice(0, 60)
+  if (cast.length) {
+    parts.push('【主要人物与物品的现状】')
+    for (const b of cast) {
+      const state = Object.keys(b.state || {}).length ? `｜${JSON.stringify(b.state)}` : ''
+      parts.push(cut(`【${b.name}】${b.content}${state}`, 160))
+    }
   }
   if (recent.length) {
     parts.push('【最近章节】')

@@ -24,6 +24,8 @@ export interface GenreGuide {
   protagonist: string
   /** 这个题材最容易犯的错 */
   pitfalls: string
+  /** 写这类故事时每一章都要守住的写法。只有部分题材整理过 */
+  craft?: string
   /** 书名风格 */
   titleStyle: string
 }
@@ -77,6 +79,14 @@ export const GENRE_GUIDES: GenreGuide[] = [
     protagonist: '智商高、观察力敏锐，但要有区别于其他推理主角的特点（如高智商低情商）。普通人主角的性格要随事件深入而成长。',
     pitfalls:
       '不能出现真实地名、政府机关及领导人名称；不细致刻画封建迷信，将其作为批判对象；血腥场面模糊化；女性向不出现冥婚、结阴亲、怀鬼胎；不能"一切都是一场梦"。',
+    /** 写这类故事时每一章都要守住的写法，按番茄官方写作课堂的悬疑类课程整理 */
+    craft:
+      '悬疑从日常里的反常细节切入：越是寻常的场景（家里、单位、邻里），出了一件不该发生的小事，越让人不安。开篇直接抛出这个反常事件，不要先铺垫背景。' +
+      '线索要提前埋：读者回头去看，能找到真相的提示。真相揭晓时必须和前面埋的线索对得上，不能凭空冒出一个之前从没出现过的人和物。' +
+      '反转要一层比一层深：第一个疑问解开一部分时，冒出一个更大的疑问；不要只有一个开头的悬念，后面越来越弱。' +
+      '可以一条明线加一条暗线：明线写主角怎么一步步查，暗线写对面的人怎么一步步布置，两条线在关键时刻撞到一起。' +
+      '主角靠观察和推理破局，不靠运气；对手要有脑子，不能到了关键处突然犯蠢。' +
+      '悬疑之外要有一个人情的内核：死者或当事人有自己的执念和委屈，案件解决时，人心也要有一个交代。',
     titleStyle: '突出悬念与诡异感，让人一看就知道是悬疑。'
   },
   {
@@ -215,7 +225,29 @@ export const GENRE_GUIDES: GenreGuide[] = [
 export function findGenreGuide(genre: string): GenreGuide | undefined {
   const g = (genre || '').trim().toLowerCase()
   if (!g) return undefined
-  return GENRE_GUIDES.find((x) => g === x.name || x.aliases.some((a) => g.includes(a.toLowerCase()) || a.toLowerCase().includes(g)))
+  // 题材名和某个指南的名字一模一样：直接用它
+  const exact = GENRE_GUIDES.find((x) => g === x.name.toLowerCase())
+  if (exact) return exact
+  // 一本书的题材常写成"男频都市·悬疑灵异"，里面有好几个词都能对上题材。
+  // 不能取第一个对上的（那总是"都市"），要看哪个题材的词出现得最靠后：
+  // 越靠后的词一般是更细的分类，才是这本书真正的类型。
+  // 短故事专用的词（日常、治愈、世情……）只在题材里写明是短故事时才算，
+  // 否则"都市日常"会被当成一篇治愈短故事
+  const isShort = /短故事|短篇/.test(g)
+  let best: { guide: GenreGuide; at: number; word: string } | undefined
+  for (const guide of GENRE_GUIDES) {
+    const shortOnly = guide.name.includes('短故事')
+    if (shortOnly && !isShort) continue
+    for (const word of [guide.name, ...guide.aliases]) {
+      // 不是短故事的书，不用短故事专用的词去匹配
+      if (!isShort && ['治愈', '日常', '世情', '温情'].includes(word)) continue
+      const at = g.lastIndexOf(word.toLowerCase())
+      if (at < 0) continue
+      // 位置相同时，词更长的那个更具体（「女频玄幻」比「玄幻」更明确）
+      if (!best || at > best.at || (at === best.at && word.length > best.word.length)) best = { guide, at, word }
+    }
+  }
+  return best?.guide
 }
 
 /** 把题材指南整理成注入提示词的文本 */
@@ -232,6 +264,18 @@ export function genreGuideText(genre: string): string {
     `这个题材最容易犯的错：${guide.pitfalls}`,
     `书名风格：${guide.titleStyle}`
   ].join('\n')
+}
+
+/**
+ * 写每一章时用到的题材要点：这个题材的写法和最容易犯的错。
+ * 构思新书用的完整说明里有书名、简介这些内容，写章节时不需要，所以单独取这一部分
+ */
+export function genreCraftText(genre: string): string {
+  const guide = findGenreGuide(genre)
+  if (!guide) return ''
+  return [`【这个题材的写法：${guide.name}】`, guide.craft ? guide.craft : '', `最容易犯的错：${guide.pitfalls}`]
+    .filter(Boolean)
+    .join('\n')
 }
 
 /** 全部题材的名称，供选题提示词参考 */

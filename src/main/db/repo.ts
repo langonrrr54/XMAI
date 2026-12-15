@@ -9,6 +9,7 @@ import type {
   Chapter,
   ChapterStatus,
   ConceptOption,
+  ConsistencyIssue,
   Foreshadowing,
   ModelSettings,
   OutlineNode,
@@ -21,6 +22,7 @@ import type {
 } from '@shared/types'
 import { decryptSecret, encryptSecret } from '../secrets'
 import { allRaw, getRaw, newId, runRaw } from './database'
+import { plainIssueDescription } from '../llm/prompts'
 
 /* ----------------------------- 工具 ----------------------------- */
 
@@ -174,7 +176,8 @@ export const bookRepo = {
       'embeddings',
       'memories',
       'publish_jobs',
-      'deai_backups'
+      'deai_backups',
+      'review_issues'
     ]) {
       runRaw(`DELETE FROM ${table} WHERE book_id = ?`, [id])
     }
@@ -223,6 +226,14 @@ function mapChapter(r: ChapterRow): Chapter {
     createdAt: r.created_at,
     updatedAt: r.updated_at
   }
+}
+
+/** 每多少章算一卷。几千章的书靠分卷逐段保存剧情摘要，写到哪里都能回看之前的脉络 */
+export const CHAPTERS_PER_VOLUME = 100
+
+/** 按章号算出它属于第几卷（第 1~100 章是第 1 卷，第 101~200 章是第 2 卷，依此类推） */
+export function volumeNoForChapter(chapterNo: number): number {
+  return Math.max(1, Math.ceil(Math.max(1, chapterNo) / CHAPTERS_PER_VOLUME))
 }
 
 export const chapterRepo = {
@@ -306,7 +317,7 @@ export const chapterRepo = {
       [
         id,
         input.bookId,
-        input.volumeNo ?? 1,
+        input.volumeNo ?? volumeNoForChapter(input.chapterNo),
         input.chapterNo,
         input.title || `第${input.chapterNo}章`,
         input.outline || '',
@@ -432,6 +443,7 @@ interface BibleRow {
   locked: number
   updated_at: number
   last_chapter_no: number
+  last_seen_chapter_no?: number
 }
 
 function mapBible(r: BibleRow): BibleEntry {
@@ -445,7 +457,8 @@ function mapBible(r: BibleRow): BibleEntry {
     importance: r.importance,
     locked: r.locked === 1,
     updatedAt: r.updated_at,
-    lastChapterNo: r.last_chapter_no
+    lastChapterNo: r.last_chapter_no,
+    lastSeenChapterNo: Number(r.last_seen_chapter_no || 0)
   }
 }
 
@@ -524,6 +537,10 @@ export const bibleRepo = {
   },
   remove(id: string): void {
     runRaw('DELETE FROM bible_entries WHERE id=?', [id])
+  },
+  /** 记下一条设定最后一次出场的章号（只会在更大的章号时更新） */
+  markSeen(id: string, chapterNo: number): void {
+    runRaw('UPDATE bible_entries SET last_seen_chapter_no=? WHERE id=? AND last_seen_chapter_no<?', [chapterNo, id, chapterNo])
   },
   clear(bookId: string): void {
     runRaw('DELETE FROM bible_entries WHERE book_id=?', [bookId])
@@ -784,18 +801,44 @@ export const memoryRepo = {
       [bookId]
     ).map((r) => ({ id: r.id, kind: r.kind, content: r.content, importance: r.importance, createdAt: r.created_at }))
   },
-  add(bookId: string, kind: string, content: string, importance = 3): void {
-    runRaw('INSERT INTO memories(id,book_id,kind,content,importance,created_at) VALUES(?,?,?,?,?,?)', [
+  /** chapterNo：这条记忆出自哪一章（事实用）。同一章重新写摘要时按它来替换 */
+  add(bookId: string, kind: string, content: string, importance = 3, chapterNo = 0): void {
+    runRaw('INSERT INTO memories(id,book_id,kind,content,importance,chapter_no,created_at) VALUES(?,?,?,?,?,?,?)', [
       newId('mm_'),
       bookId,
       kind,
       content,
       importance,
+      chapterNo,
       now()
     ])
   },
   remove(id: string): void {
     runRaw('DELETE FROM memories WHERE id=?', [id])
+  },
+  /** 删掉某一章记下的全部事实（这一章重新写摘要之前调用） */
+  removeFactsOfChapter(bookId: string, chapterNo: number): void {
+    runRaw("DELETE FROM memories WHERE book_id=? AND kind='fact' AND chapter_no=?", [bookId, chapterNo])
+  },
+  /** 既定事实：最近记下的若干条（新的在前）和总数，界面用 */
+  factsPage(bookId: string, limit = 200): { total: number; items: { id: string; content: string; chapterNo: number }[] } {
+    const total = Number(getRaw<{ n: number }>("SELECT COUNT(*) AS n FROM memories WHERE book_id=? AND kind='fact'", [bookId])?.n || 0)
+    const items = allRaw<{ id: string; content: string; chapter_no: number }>(
+      "SELECT id, content, chapter_no FROM memories WHERE book_id=? AND kind='fact' ORDER BY created_at DESC LIMIT ?",
+      [bookId, limit]
+    ).map((r) => ({ id: r.id, content: r.content, chapterNo: r.chapter_no || 0 }))
+    return { total, items }
+  },
+  /** 删掉一条记错的事实 */
+  removeFact(id: string): void {
+    runRaw("DELETE FROM memories WHERE id=? AND kind='fact'", [id])
+  },
+  /** 审校记下的备注（哪一章审出了什么问题），新的在前 */
+  reviewNotes(bookId: string): { id: string; content: string; createdAt: number }[] {
+    return allRaw<{ id: string; content: string; created_at: number }>(
+      "SELECT id, content, created_at FROM memories WHERE book_id=? AND kind='review' ORDER BY created_at DESC",
+      [bookId]
+    ).map((r) => ({ id: r.id, content: r.content, createdAt: r.created_at }))
   },
 
   /**
@@ -810,6 +853,13 @@ export const memoryRepo = {
       [bookId, limit]
     )
     return rows.map((r) => ({ content: r.content, createdAt: r.created_at }))
+  },
+
+  /** 这本书的全部"既定事实"，文字原样取出。保存新事实前用它来判断是不是重复 */
+  listFacts(bookId: string): string[] {
+    return allRaw<{ content: string }>("SELECT content FROM memories WHERE book_id=? AND kind='fact'", [bookId]).map(
+      (r) => r.content
+    )
   },
 
   /**
@@ -879,6 +929,215 @@ export const memoryRepo = {
       [bookId, bookId]
     )
     return before - memoryRepo.factCount(bookId)
+  }
+}
+
+/* ----------------------------- 审校问题 ----------------------------- */
+
+/** 一条审校问题在库里的样子 */
+export interface ReviewIssueRow {
+  id: string
+  bookId: string
+  chapterNo: number
+  type: string
+  severity: string
+  description: string
+  /** open：还没解决；closed：审校复核后关掉的，审校以后又报它会重新打开；resolved：用户手动标为已处理 */
+  status: 'open' | 'closed' | 'resolved'
+  /** 发现这个问题时正文的指纹 */
+  contentSig: string
+  /** 最近一次确认它仍然存在时正文的指纹 */
+  lastSeenSig: string
+  createdAt: number
+  updatedAt: number
+}
+
+/**
+ * 把一句问题描述整理成用来比较的样子：去掉空白和全部标点
+ */
+export function issueKey(text: string): string {
+  return String(text || '').replace(/[\s\p{P}\p{S}]/gu, '')
+}
+
+/**
+ * 两句问题描述说的是不是同一个问题。
+ *
+ * 审校会把一章读两遍，同一个问题两遍的描述常常只差一点：一个标点、多一个"了"或少一个"落"
+ * （"拖慢了结尾段落"和"拖慢结尾段"）。逐字比较会把它们当成两个问题，同一个问题就被记了两条。
+ * 这里按"相同的字占多少"来判断：按顺序能对上的字达到较短一句的八成，就是同一个问题。
+ * 六个字以下的短句不按比例判断（碰巧相同的太多）；六到十一个字的短句要求几乎一样（九成），
+ * 免得把"结尾变成那张"和"结尾变成那堆纸"这种短而不同的两句并成一条。
+ * 开头相同、结尾不同的两句（"结尾变成那张"和"结尾变成那堆纸"）相同比例低，仍然是两个问题
+ */
+export function sameIssue(a: string, b: string): boolean {
+  const x = issueKey(plainIssueDescription(a)), y = issueKey(plainIssueDescription(b))
+  if (!x || !y) return false
+  if (x === y) return true
+  const short = Math.min(x.length, y.length)
+  // 太短的句子（6 个字以下）不按比例判断：碰巧相同的太多
+  if (short < 6) return false
+  // 最长的公共部分（按顺序、可以不连续）
+  let prev = new Array(y.length + 1).fill(0)
+  for (let i = 1; i <= x.length; i++) {
+    const cur = [0]
+    for (let j = 1; j <= y.length; j++) {
+      cur[j] = x[i - 1] === y[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1])
+    }
+    prev = cur
+  }
+  const ratio = prev[y.length] / short
+  // 长句（12 字及以上）八成相同就算同一条；短句（6~11 字）字数少，要求九成相同才算
+  return ratio >= (short < 12 ? 0.9 : 0.8)
+}
+
+/**
+ * 正文指纹：对整段正文（去掉空白）算的一个校验值，加上长度。
+ * 只用来判断"正文和上次审校时比有没有改过"。改了一个字、一个数字都会不同；
+ * 只改空格和换行不算改过。不要求防碰撞，只要正文不同值就不同。
+ */
+export function contentSignature(content: string): string {
+  const body = String(content || '').replace(/\s+/g, '')
+  // 两个整数滚动计算，任何一个字不同结果都会不同
+  let a = 5381
+  let b = 0x1505
+  for (let i = 0; i < body.length; i++) {
+    const c = body.charCodeAt(i)
+    a = ((a * 33) ^ c) >>> 0
+    b = ((b * 31) + c) >>> 0
+  }
+  return `${body.length}:${a.toString(36)}:${b.toString(36)}`
+}
+
+export const reviewIssueRepo = {
+  /** 某一章还没解决的问题，旧的在前 */
+  open(bookId: string, chapterNo: number): ReviewIssueRow[] {
+    return allRaw<IssueRow>(
+      "SELECT * FROM review_issues WHERE book_id=? AND chapter_no=? AND status='open' ORDER BY created_at ASC",
+      [bookId, chapterNo]
+    ).map(mapIssue)
+  },
+  /** 一本书所有还没解决的问题，按章号排 */
+  openOfBook(bookId: string): ReviewIssueRow[] {
+    return allRaw<IssueRow>("SELECT * FROM review_issues WHERE book_id=? AND status='open' ORDER BY chapter_no ASC, created_at ASC", [
+      bookId
+    ]).map(mapIssue)
+  },
+  /**
+   * 记下这一章一次审校的结果，返回这一章现在还没解决的问题。
+   *
+   * sig 是这次审校的正文指纹。previous 是这次审校之前留下的问题；links 说明这次清单里的哪一条
+   * 对应之前的哪一条（同一个问题，说法可能不同，由审校模型指认）：
+   * - 对上了的：不新增，更新那一条旧问题（描述换成最新的说法）
+   * - 没对上的每一条：当作新问题记下
+   * - 之前的某一条没有被任何一条对上：正文没改过（指纹和上次一样）就保留，正文没动，问题不可能自己消失；
+   *   正文改过就标为已解决
+   *
+   * 用户手动标为已处理的问题不会因为审校又提了一次就重新打开。
+   */
+  keep(bookId: string, chapterNo: number, sig: string, found: ConsistencyIssue[], previous: ReviewIssueRow[], links: Map<string, ReviewIssueRow>): ReviewIssueRow[] {
+    const t = now()
+    const rows = allRaw<IssueRow>('SELECT * FROM review_issues WHERE book_id=? AND chapter_no=?', [bookId, chapterNo]).map(mapIssue)
+    const byId = new Map<string, ReviewIssueRow>()
+    for (const row of rows) byId.set(row.id, row)
+    // 之前的问题按 id 找当前的记录（传进来的是审校开始时读出的快照）
+    const openBefore = previous.map((p) => byId.get(p.id)).filter((row): row is ReviewIssueRow => !!row && row.status === 'open')
+
+    // 这次清单里的每一条
+    const used = new Set<string>()
+    // 这次已经记下的描述：清单里前后两条说的是同一个问题时，不能记成两条
+    const filedNow: string[] = []
+    for (const issue of found) {
+      // 审校模型这次给的原始说法：links 是按它建的（"这条对应上次哪一条"的指认），要先拿它去查
+      const raw = String(issue?.description || '').trim()
+      // 只记问题本身。审校常在描述里带一句"上次指出的""原样保留"，那是它对照当时的正文说的；
+      // 原样存下来、下次又交给它看，会让它顺着这句话把已经改好的地方再报一遍
+      const description = plainIssueDescription(raw)
+      if (!description) continue
+      // 这一条和这次清单里前面已经记下的某一条是同一个问题：不重复记
+      if (filedNow.some((d) => sameIssue(d, description))) continue
+      filedNow.push(description)
+      // 这条问题对应已有的哪一条：先看审校模型的指认（按原始说法查），再看已有的问题里有没有同一个
+      const linked = links.get(raw) ?? links.get(description)
+      const current = (linked ? byId.get(linked.id) : undefined) ?? rows.find((row) => sameIssue(row.description, description))
+      if (current && current.status === 'open') {
+        used.add(current.id)
+        runRaw('UPDATE review_issues SET type=?, severity=?, description=?, last_seen_sig=?, updated_at=? WHERE id=?', [
+          String(issue.type || current.type),
+          String(issue.severity || current.severity),
+          description,
+          sig,
+          t,
+          current.id
+        ])
+        current.description = description
+        current.lastSeenSig = sig
+        current.updatedAt = t
+        continue
+      }
+      // 已有的那一条是审校自己关掉的（不是用户手动标为已处理的）：审校现在又报了它，重新打开
+      if (current && current.status === 'closed') {
+        used.add(current.id)
+        runRaw("UPDATE review_issues SET status='open', type=?, severity=?, description=?, last_seen_sig=?, updated_at=? WHERE id=?", [
+          String(issue.type || current.type),
+          String(issue.severity || current.severity),
+          description,
+          sig,
+          t,
+          current.id
+        ])
+        continue
+      }
+      // 已有的那一条是用户手动标为已处理的：不重新打开，也不新增
+      if (current && current.status === 'resolved') continue
+      const id = newId('ri_')
+      runRaw(
+        'INSERT INTO review_issues(id,book_id,chapter_no,type,severity,description,status,content_sig,last_seen_sig,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        [id, bookId, chapterNo, String(issue.type || 'logic'), String(issue.severity || 'medium'), description, 'open', sig, sig, t, t]
+      )
+      used.add(id)
+    }
+
+    // 之前的问题，这次没有任何一条对上它
+    for (const row of openBefore) {
+      if (used.has(row.id)) continue
+      if (sig === row.lastSeenSig) {
+        runRaw('UPDATE review_issues SET updated_at=? WHERE id=?', [t, row.id])
+      } else {
+        // 审校自己关掉的记为 closed，和用户手动标为已处理的（resolved）分开：审校以后又报了它，要能重新打开
+        runRaw("UPDATE review_issues SET status='closed', updated_at=? WHERE id=?", [t, row.id])
+      }
+    }
+    return this.open(bookId, chapterNo)
+  },
+  /** 用户手动把一个问题标为已处理 */
+  resolve(id: string): void {
+    runRaw("UPDATE review_issues SET status='resolved', updated_at=? WHERE id=?", [now(), id])
+  },
+  /** 用户重新打开一个问题 */
+  reopen(id: string): void {
+    runRaw("UPDATE review_issues SET status='open', updated_at=? WHERE id=?", [now(), id])
+  },
+  /** 删掉一本书的全部审校问题（删除书籍时用） */
+  clear(bookId: string): void {
+    runRaw('DELETE FROM review_issues WHERE book_id=?', [bookId])
+  }
+}
+
+type IssueRow = Record<string, unknown>
+
+function mapIssue(r: IssueRow): ReviewIssueRow {
+  return {
+    id: String(r.id),
+    bookId: String(r.book_id),
+    chapterNo: Number(r.chapter_no || 0),
+    type: String(r.type || 'logic'),
+    severity: String(r.severity || 'medium'),
+    description: String(r.description || ''),
+    status: r.status === 'resolved' ? 'resolved' : r.status === 'closed' ? 'closed' : 'open',
+    contentSig: String(r.content_sig || ''),
+    lastSeenSig: String(r.last_seen_sig || ''),
+    createdAt: Number(r.created_at || 0),
+    updatedAt: Number(r.updated_at || 0)
   }
 }
 
@@ -1041,7 +1300,8 @@ function mapProvider(r: ProviderRow): ProviderProfile {
     name: r.name,
     baseUrl: r.base_url,
     apiKey: decryptSecret(r.api_key),
-    models: { ...EMPTY_MODELS, ...j<Partial<ModelSettings['models']>>(r.models, {}) },
+    // models 那个 JSON 里除了模型分工，还存着各模型的思考强度和各模型的能力
+    models: { ...EMPTY_MODELS, ...j<Partial<ProviderProfile['models']>>(r.models, {}) },
     temperature: r.temperature,
     maxTokens: r.max_tokens,
     extraHeaders: r.extra_headers,
@@ -1092,8 +1352,17 @@ export const providerRepo = {
   update(id: string, patch: Partial<ProviderInput>): void {
     const cur = getRaw<ProviderRow>('SELECT * FROM providers WHERE id=?', [id])
     if (!cur) throw new Error('供应商配置不存在')
+    // models 那个 JSON 里除了模型分工，还存着各模型的思考强度（reasoningEfforts）和各模型的能力（modelAbilities）
     const models = patch.models
-      ? JSON.stringify({ ...EMPTY_MODELS, ...j<Partial<ModelSettings['models']>>(cur.models, {}), ...patch.models })
+      ? JSON.stringify({
+          ...EMPTY_MODELS,
+          ...j<Partial<ProviderProfile['models']>>(cur.models, {}),
+          ...patch.models,
+          ...((patch.models.reasoningEfforts !== undefined || patch.models.modelAbilities !== undefined) && {
+            reasoningEfforts: patch.models.reasoningEfforts ?? j<Partial<ProviderProfile['models']>>(cur.models, {}).reasoningEfforts,
+            modelAbilities: patch.models.modelAbilities ?? j<Partial<ProviderProfile['models']>>(cur.models, {}).modelAbilities
+          })
+        })
       : cur.models
     const fetched = patch.fetchedModels
       ? JSON.stringify(patch.fetchedModels.slice(0, 500))

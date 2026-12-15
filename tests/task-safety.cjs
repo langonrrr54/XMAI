@@ -25,6 +25,7 @@ const electronStub =
       'export const nativeImage=()=>({resize:()=>({toPNG:()=>Buffer.alloc(0)}),isEmpty:()=>true})',
       `export const ipcMain={handle:(channel,fn)=>{globalThis[Symbol.for('xm.handlers')].set(channel,fn)}}`,
       'export const BrowserWindow={getAllWindows:()=>[]}',
+      'export const nativeTheme={themeSource:"system"}',
       'export default {}'
     ].join(';')
   )

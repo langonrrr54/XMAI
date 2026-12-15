@@ -357,13 +357,9 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
             <span className="text-[13px]">🏷</span> {isShort ? '短故事分类' : '阅读标签'}
           </div>
           <div className="text-[10.5px] text-fg/25">
-            番茄词表 {vocab ? `(${vocab.snapshot} 快照)` : ''} ·{' '}
-            {isShort ? '主分类必选，合计最多 8 个（情节/角色/情绪/背景）' : '主分类 1 个，主题/角色/情节各最多 2 个'}
+            {isShort ? '主分类必选，合计最多 8 个' : '主分类 1 个，主题/角色/情节各最多 2 个'}
           </div>
           <div className="flex-1" />
-          <button className="btn-ghost btn-sm" disabled={!!tagBusy} onClick={() => void autoTags()}>
-            {tagBusy === 'suggest' ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />} 自动选标签
-          </button>
           <button className="btn-ghost btn-sm" disabled={!!tagBusy} onClick={() => void saveTags()}>
             保存
           </button>
@@ -371,6 +367,31 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
             {tagBusy === 'apply' ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />} 勾选到后台
           </button>
         </div>
+
+        {/* 还没选过标签：先用一个按钮让 AI 选好，不让人一上来就面对几十个标签 */}
+        {!tagPick.main && !tagBusy && (
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-accent/20 bg-accent/[0.05] px-4 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] text-fg/85">这本书还没有选阅读标签</div>
+              <p className="mt-0.5 text-[11.5px] leading-relaxed text-fg/40">
+                标签决定这本书会被推荐给哪类读者。让 AI 根据书名、简介和内容帮你选好，再按需要调整就行。
+              </p>
+            </div>
+            <button className="btn-primary btn-sm shrink-0" onClick={() => void autoTags()}>
+              <Sparkles size={13} /> 让 AI 选标签
+            </button>
+          </div>
+        )}
+
+        {/* 已经选过：显示全部标签供调整，并保留"重新让 AI 选" */}
+        {(tagPick.main || tagBusy) && (
+          <>
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-fg/35">下面的标签可以按需要点选或取消。</span>
+              <button className="btn-ghost btn-sm !py-0.5 text-[11px]" disabled={!!tagBusy} onClick={() => void autoTags()}>
+                {tagBusy === 'suggest' ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} 重新让 AI 选
+              </button>
+            </div>
 
         <div className="space-y-2.5">
           {tagGroups.map(({ key, label, limit }) => {
@@ -413,6 +434,8 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
             )
           })}
         </div>
+          </>
+        )}
         {tagReport && <p className="mt-2 text-[11px] text-ok">{tagReport}</p>}
         <p className="mt-2 text-[10.5px] leading-relaxed text-fg/25">
           {isShort

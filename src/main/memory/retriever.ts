@@ -16,6 +16,8 @@ export interface MemoryHit {
   title: string
   text: string
   score: number
+  /** 只按关键词算出的相关度（不含"越近越靠前"的加分） */
+  keywordScore?: number
   sources: string[]
 }
 
@@ -39,23 +41,34 @@ export function embeddingSignature(): 'remote' | 'local' {
 /**
  * 检查索引是否与当前配置匹配；不匹配就自动重建。
  * 触发场景：换了 embedding 模型、维度变了、从远程切到本地（或反之）。
+ *
+ * fillMissing：检索条目是 0、但书里已经有带摘要的章节时（旧版本写的、导入的章节，或者中途失败），
+ * 是否补建这些条目。启动时的检查传 true，在后台补齐；
+ * 写作前传 false，因为几千章的书补建要十几秒，不该让用户点了"写下一章"之后干等。
+ * 没有这些条目时检索照样能用（它主要靠章节摘要和关键词）。
+ *
  * 返回 { rebuilt, reason }，调用方可据此提示用户。
  */
-export async function ensureIndexFresh(bookId: string): Promise<{ rebuilt: boolean; reason: string }> {
+export async function ensureIndexFresh(
+  bookId: string,
+  opts: { fillMissing?: boolean } = {}
+): Promise<{ rebuilt: boolean; reason: string }> {
   const want = currentIndexFingerprint()
   const saved = settingsRepo.get<string>(`index_fp:${bookId}`, '')
-  if (saved === want) return { rebuilt: false, reason: '' }
-
-  // 索引里没有向量时不必重建（还没写过东西）
   const count = embeddingRepo.count(bookId)
+  if (saved === want && count > 0) return { rebuilt: false, reason: '' }
   if (count === 0) {
-    settingsRepo.set(`index_fp:${bookId}`, want)
-    return { rebuilt: false, reason: '' }
+    const withSummary = chapterRepo.list(bookId).filter((c) => c.summary.trim()).length
+    if (withSummary === 0) {
+      settingsRepo.set(`index_fp:${bookId}`, want)
+      return { rebuilt: false, reason: '' }
+    }
+    if (opts.fillMissing === false) return { rebuilt: false, reason: '' }
+    await rebuildBookIndex(bookId)
+    return { rebuilt: true, reason: '为已有的章节补建可查找的记忆' }
   }
 
-  const reason = saved
-    ? `索引配置变了（${saved} → ${want}），正在自动重建`
-    : `首次建立索引（${want}）`
+  const reason = `索引配置变了（${saved} → ${want}），正在自动重建`
   await rebuildBookIndex(bookId)
   settingsRepo.set(`index_fp:${bookId}`, want)
   return { rebuilt: true, reason }
@@ -139,9 +152,10 @@ export async function retrieve(
     })),
     ...bible.map((b) => ({ id: `bible:${b.id}`, text: `${b.name} ${b.content} ${JSON.stringify(b.state)}` }))
   ]
-  const lexical = bm25Search(docs, query, topK * 4)
+  // 关键词搜索多要一些结果：同一个人物、同一件事反复出现时，很多章节的关键词得分完全一样，
+  // 只取最前面几条的话，最近的章节会在这一步就被截掉，后面的"越近越靠前"也就无从谈起
+  const lexical = bm25Search(docs, query, Math.max(topK * 4, 200))
   const lexicalMax = lexical[0]?.score || 1
-
   // 2) 向量相似度（仅摘要）
   const semHits = new Map<string, number>()
   const rows = embeddingRepo.list(book.id)
@@ -191,7 +205,9 @@ export async function retrieve(
       chapterNo: c.chapterNo,
       title: c.title,
       text: c.summary,
+      // 关键词得分单独记下来：后面用来在一组同样相关的章节里挑出"最早发生"的那一章
       score: score + entityBoost,
+      keywordScore: (lex?.score || 0) / lexicalMax + entityBoost,
       sources: [lex ? 'keyword' : '', sem ? 'vector' : '', 'recency'].filter(Boolean)
     })
   }
@@ -209,7 +225,23 @@ export async function retrieve(
     })
   }
 
-  return Array.from(byId.values())
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topK)
+  const ranked = Array.from(byId.values()).sort((a, b) => b.score - a.score)
+
+  // 几千章的书里，同一个人、同一件事会反复出现。只按综合分排序时，越近的章节分越高，
+  // 这件事"最早发生"的那一章会被挤到后面，写作时就想不起它的来历。
+  // 做法：结果里固定留一个位置给它（关键词同样吻合的章节里最早的那一章），其余位置照常按分数排。
+  const keywordMax = Math.max(...ranked.map((h) => h.keywordScore || 0), 1e-9)
+  let origin: MemoryHit | undefined
+  if (keywordMax > 0) {
+    origin = ranked
+      .filter((h) => h.refType === 'chapter' && (h.keywordScore || 0) >= keywordMax * 0.92)
+      .sort((a, b) => a.chapterNo - b.chapterNo)[0]
+  }
+  if (!origin) return ranked.slice(0, topK)
+  // 来历排在最相关的一章之后：先知道"现在是什么情况"，再知道"它是从哪开始的"
+  const rest = ranked.filter((h) => h.refId !== origin.refId)
+  const picked = rest.slice(0, 1)
+  picked.push(origin)
+  picked.push(...rest.slice(1, Math.max(1, topK - 2)))
+  return picked.slice(0, topK)
 }

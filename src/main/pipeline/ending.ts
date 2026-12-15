@@ -37,7 +37,7 @@ export async function judgeEnding(bookId: string): Promise<EndingJudgement> {
         })
       }
     ],
-    { purpose: 'judge', temperature: 0.2, maxTokens: 1200, json: true }
+    { purpose: 'judge', temperature: 0.2,  json: true }
   )
   const data = extractJson<Partial<EndingJudgement>>(res.content)
   return {

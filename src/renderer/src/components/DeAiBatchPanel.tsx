@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, CheckCircle2, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
 import type { Book, Chapter } from '@shared/types'
 import { useApp } from '../store/useApp'
 import { Modal, StatusDot } from './ui'
@@ -29,6 +29,8 @@ export default function DeAiBatchPanel({
   const [filter, setFilter] = useState<Filter>('today')
   const [busy, setBusy] = useState('')
   const [open, setOpen] = useState(false)
+  /** 面板默认收起，点标题一行展开 */
+  const [expanded, setExpanded] = useState(false)
 
   const running = tasks.find((t) => t.kind === 'deai' && t.status === 'running' && t.refId === book.id)
 
@@ -135,22 +137,44 @@ export default function DeAiBatchPanel({
 
   return (
     <>
-      <div className="panel p-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="section-title flex items-center gap-1.5">
-            <Sparkles size={14} /> 批量去AI味
-          </div>
-          <div className="text-[10.5px] text-fg/25">
-            已处理 {groups.done.length} 章 · 未处理 {groups.pending.length} 章（今天写的 {groups.today.length} 章）
-          </div>
-          <div className="flex-1" />
-          {running ? (
+      {/* 默认收起：写作时已经会自动去 AI 味，这里只在需要补处理或恢复原稿时才展开 */}
+      <div className="panel p-3">
+        {running ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="section-title flex items-center gap-1.5">
+              <Sparkles size={14} /> 去AI味
+            </div>
             <span className="flex items-center gap-1.5 rounded-lg border border-accent/25 bg-accent/10 px-2.5 py-1 text-[11px] text-accent">
               <Loader2 size={12} className="animate-spin" />
-              正在跑 {running.progress}% · {running.detail}
+              正在处理 {running.progress}% · {running.detail}
             </span>
-          ) : (
-            <>
+          </div>
+        ) : (
+          <button
+            className="flex w-full items-center gap-2 text-left"
+            title={expanded ? '收起' : '展开：补处理还没去 AI 味的章节，或把某一章恢复成去 AI 味之前的原稿'}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <div className="section-title flex items-center gap-1.5">
+              <Sparkles size={14} /> 去AI味
+            </div>
+            <span className="min-w-0 truncate text-[11px] text-fg/35">
+              {groups.pending.length
+                ? `还有 ${groups.pending.length} 章没处理（写作时会自动处理）`
+                : '所有章节都已处理'}
+            </span>
+            <div className="flex-1" />
+            <span className="text-[11px] text-fg/40">{expanded ? '收起' : '展开'}</span>
+            <ChevronDown size={13} className={'text-fg/40 transition-transform ' + (expanded ? 'rotate-180' : '')} />
+          </button>
+        )}
+        {expanded && !running && (
+          <>
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line/6 pt-3">
+              <div className="text-[11px] text-fg/40">
+                已处理 {groups.done.length} 章 · 未处理 {groups.pending.length} 章（今天写的 {groups.today.length} 章）
+              </div>
+              <div className="flex-1" />
               <button
                 className="btn-ghost btn-sm"
                 disabled={!!busy || !groups.today.length}
@@ -159,23 +183,21 @@ export default function DeAiBatchPanel({
                 处理今天的 {groups.today.length} 章
               </button>
               <button
-                className="btn-primary btn-sm"
+                className="btn-ghost btn-sm"
                 disabled={!!busy || !groups.pending.length}
                 onClick={() => void runBatch(groups.pending.map((c) => c.id))}
               >
                 处理全部未处理 {groups.pending.length} 章
               </button>
-            </>
-          )}
-          <button className="btn-ghost btn-sm" onClick={() => setOpen(true)}>
-            选择章节
-          </button>
-        </div>
-
-        <p className="mt-2 text-[10.5px] leading-relaxed text-fg/30">
-          只会处理「未去AI味」的章节。已处理过的章节会打标记，下次批量自动跳过——所以今天 20 章、明天新增 10 章，
-          点批量只会跑新的 10 章。需要重跑已处理章节时，在「选择章节」里手动勾选。
-        </p>
+              <button className="btn-ghost btn-sm" onClick={() => setOpen(true)}>
+                选择章节
+              </button>
+            </div>
+            <p className="mt-2 text-[11px] leading-relaxed text-fg/30">
+              写作时默认会自动去 AI 味，所以这里通常不需要操作。关闭过自动去 AI 味、或者想恢复某一章的原稿时，可以在这里处理。
+            </p>
+          </>
+        )}
       </div>
 
       <Modal

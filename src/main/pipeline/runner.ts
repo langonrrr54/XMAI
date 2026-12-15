@@ -7,10 +7,13 @@ import type { Chapter, ConsistencyIssue, EndingJudgement, PipelineEvent, Pipelin
 import { cleanNovelText, writeChapter, rewriteChapter } from './chapterWriter'
 import { chapterRepo, bookRepo, memoryRepo } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
-import { checkConsistency } from '../memory/memoryService'
+import { reviewOneChapter } from '../memory/memoryService'
 import { persistNow } from '../db/database'
 import { ensureChapterTitle, volumeOfChapter } from './bookForge'
 import { judgeEnding } from './ending'
+
+/** 一次连续写作时，每隔这么多章把前面没审完的章节补审一次 */
+const REVIEW_EVERY = 10
 
 export interface RunOptions {
   autoReview?: boolean
@@ -82,85 +85,106 @@ export class WritingRunner extends EventEmitter {
       chapterNo: this.status.current || undefined,
       phase: this.status.phase,
       message,
-      progress: { current: this.status.current, total: this.status.total },
+      progress: {
+        current: this.status.current,
+        total: this.status.total,
+        done: this.status.done,
+        streamedChars: this.status.streamedChars,
+        wordsPerChapter: this.status.wordsPerChapter
+      },
       at: Date.now(),
       ...extra
     }
     this.emit('event', event)
   }
 
-  /** 流式过程中每 6 秒保存一次草稿，防止关闭软件丢失已生成内容 */
-  private savePartial(bookId: string, chapterNo: number, full: string): void {
-    if (full.length < 200) return
+  /**
+   * 把写作过程中已生成的内容存为草稿，防止关闭软件或断网丢失。返回存下的字数（没存时为 0）。
+   * 流式过程中每 6 秒调用一次；写作中断（断网、暂停、停止、出错）的那一刻也会调用一次。
+   */
+  private savePartial(bookId: string, chapterNo: number, full: string): number {
     try {
-      const existing = chapterRepo.getByNo(bookId, chapterNo)
-      if (existing && existing.content && existing.status !== 'planned') return
       const cleaned = cleanNovelText(full, chapterNo)
-      if (cleaned.length < 200) return
+      // 刚开始写的几个字、或者清理后什么都不剩，不值得单独存一章
+      if (cleaned.trim().length < 20) return 0
+      const existing = chapterRepo.getByNo(bookId, chapterNo)
+      // 这一章已经有完整正文（重写、修改过）：不能用半截草稿覆盖它
+      if (existing && existing.content && existing.status !== 'planned') return 0
+      // 内容比已存的草稿更长时才更新
+      if (existing && existing.status === 'planned' && existing.content.length >= cleaned.length) return 0
       const { volumeNo } = volumeOfChapter(bookId, chapterNo)
       chapterRepo.upsert({
         bookId,
         chapterNo,
         volumeNo,
-        title: ensureChapterTitle(bookId, chapterNo),
+        title: existing?.title || ensureChapterTitle(bookId, chapterNo),
         content: cleaned,
         status: 'planned'
       })
+      return cleaned.length
     } catch (err) {
       console.warn('[runner] 草稿保存失败', err)
+      return 0
     }
   }
 
   /**
    * 收尾补审：写作过程中审校失败的章节（请求超时、限流、模型返回异常）在这里再审一遍。
-   * 仍然失败的章节保持「待审校」，用户可以在章节列表里单独重审。
+   * 审出需要修的问题时会先自动修稿，修完再复审一遍；仍然有问题的章节保持「待审校」，
+   * 用户可以在章节列表里单独处理。
    */
   private async retryPendingReviews(bookId: string): Promise<number> {
-    const pending = chapterRepo.pendingReview(bookId)
-    if (!pending.length) return 0
     const book = bookRepo.get(bookId)
     if (!book) return 0
     let passed = 0
     this.status.phase = 'review'
-    this.emitEvent('log', `正在补审 ${pending.length} 个未完成审校的章节…`)
-    for (const chapter of pending) {
-      if (this.paused || this.stopping) break
-      const ctrl = new AbortController()
-      this.ctrl = ctrl
-      try {
-        const pack = await buildChapterContext({
-          book,
-          chapterNo: chapter.chapterNo,
-          chapterTitle: chapter.title,
-          outline: chapter.outline,
-          beats: []
-        })
-        const issues = await checkConsistency(
-          chapter.content,
-          pack.factsDigest,
-          book.workType,
-          chapter.chapterNo,
-          undefined,
-          ctrl.signal
-        )
-        if (issues.some((i) => i.severity !== 'low')) {
-          memoryRepo.add(
-            bookId,
-            'review',
-            `第${chapter.chapterNo}章审校：${issues.filter((i) => i.severity !== 'low').map((i) => i.description).join('；')}`,
-            2
-          )
-        }
-        chapterRepo.markReviewed(chapter.id)
-        passed++
-      } catch (err) {
+    const count = chapterRepo.pendingReview(bookId).length
+    if (!count) return 0
+    this.emitEvent('log', `正在补审 ${count} 个未完成审校的章节…`)
+    /** 已经自动修过稿的章节：修过的要再审一遍，但每章只修一次，避免反复修改 */
+    const fixedOnce = new Set<string>()
+    // 最多两遍：第一遍审校并修稿，第二遍复审修过的章节
+    for (let round = 0; round < 2; round++) {
+      const pending = chapterRepo.pendingReview(bookId)
+      let index = 0
+      for (const chapter of pending) {
         if (this.paused || this.stopping) break
-        this.emitEvent('log', `第 ${chapter.chapterNo} 章补审仍未完成：${(err as Error).message}`)
-      } finally {
-        this.ctrl = null
+        index++
+        // 补审可能发生在写作中途（每十章一次），要让人看到现在在审第几章、还剩几章，
+        // 否则进度条会一直停在"第 N 章完成"，看起来像卡住了
+        this.status.message = `补审第 ${chapter.chapterNo} 章（${index}/${pending.length}）`
+        this.emitEvent('log', this.status.message)
+        const ctrl = new AbortController()
+        this.ctrl = ctrl
+        try {
+          // 第二遍只看修过的章节；第一遍没能修好的章节不再重复审
+          if (round === 1 && !fixedOnce.has(chapter.id)) continue
+          const result = await reviewOneChapter(book, chapter, (message) => this.emitEvent('log', message), { signal: ctrl.signal })
+          if (result === 'reviewed') {
+            passed++
+          } else if (result === 'fixed') {
+            if (fixedOnce.has(chapter.id)) {
+              // 修过一次之后又被改写：不再继续修，留给用户
+              continue
+            }
+            fixedOnce.add(chapter.id)
+          } else {
+            this.emitEvent('log', `第 ${chapter.chapterNo} 章审校发现了问题，但没能自动修好，保持"待审校"`)
+          }
+        } catch (err) {
+          if (this.paused || this.stopping) break
+          this.emitEvent('log', `第 ${chapter.chapterNo} 章补审仍未完成：${(err as Error).message}`)
+        } finally {
+          this.ctrl = null
+        }
       }
+      if (this.paused || this.stopping) break
     }
+    const stillPending = chapterRepo.pendingReview(bookId).length
     if (passed) this.emitEvent('log', `补审完成：${passed} 个章节已审校`)
+    if (stillPending && !this.paused && !this.stopping) {
+      this.emitEvent('log', `还有 ${stillPending} 个章节审出了问题但没能自动修好，已保持"待审校"，可以在章节列表里打开修改`)
+    }
     return passed
   }
 
@@ -306,6 +330,9 @@ export class WritingRunner extends EventEmitter {
       done: 0,
       total: progressTotal,
       phase: 'starting',
+      // 进度条按正在写的这一章已写出的字数走，所以记下这本书一章的目标字数
+      wordsPerChapter: book?.wordsPerChapter || 2200,
+      streamedChars: 0,
       message: isShort
         ? '开始生成短故事全文'
         : untilComplete
@@ -344,6 +371,8 @@ export class WritingRunner extends EventEmitter {
         this.ctrl = ctrl
         let lastFlush = 0
         let lastPartial = 0
+        /** 写作过程中收到的最新内容。中途断开（断网、暂停、停止、出错）时把它立刻存成草稿 */
+        let latestText = ''
         try {
           const { chapter, issues } = await writeChapter({
             bookId,
@@ -353,6 +382,8 @@ export class WritingRunner extends EventEmitter {
             consistencyCheck: opts.consistencyCheck,
             finale: finaleMode,
             onDelta: (_d, full) => {
+              latestText = full
+              this.status.streamedChars = full.length
               const now = Date.now()
               if (now - lastFlush > 350) {
                 lastFlush = now
@@ -386,20 +417,41 @@ export class WritingRunner extends EventEmitter {
             issues
           })
           persistNow()
+          // 一次写很多章时，不等全部写完再补审：每隔几章把前面没审完的章节补上。
+          // 否则第 1 章审校失败后，后面几百章都是参照一个"没审过"的章节写下去的。
+          // 最后一章之后由收尾的补审处理，这里不做
+          const moreToWrite = untilComplete ? chapterNo + 1 <= hardCap : i + 1 < plannedTotal
+          if (moreToWrite && done % REVIEW_EVERY === 0 && chapterRepo.pendingReview(bookId).length) {
+            await this.retryPendingReviews(bookId)
+            // 用户可能在补审途中点了停止或暂停。循环顶部只认"暂停"，"停止"平时靠中断当前章的写作来结束；
+            // 这里不拦一下，补审结束后就会接着写下一章
+            if (this.stopping || this.paused) {
+              if (this.stopping) this.status.phase = 'idle'
+              break
+            }
+            this.status.current = chapterNo
+            this.status.phase = 'writing'
+            this.status.message = `第 ${chapterNo} 章完成`
+          }
         } catch (err) {
           const msg = (err as Error)?.message || ''
           const userInterrupted =
             this.paused || this.stopping || (err as Error).name === 'AbortError' || msg.includes('已取消')
+          // 中断的那一刻，把已经写出来的内容保存下来。
+          // 只靠每 6 秒一次的保存会漏掉最后一次保存之后的内容，刚开始写的几秒则完全没有保存
+          const keptChars = this.savePartial(bookId, chapterNo, latestText)
           if (userInterrupted) {
             this.status.phase = this.stopping ? 'idle' : 'paused'
             this.emitEvent(
               'paused',
               this.stopping
-                ? `已停止：完成 ${done} 章，中断章节已存为草稿`
-                : `已暂停于第 ${chapterNo} 章，已生成部分已存为草稿`
+                ? `已停止：完成 ${done} 章${keptChars ? `，第 ${chapterNo} 章已写的 ${keptChars} 字存为草稿` : ''}`
+                : `已暂停于第 ${chapterNo} 章${keptChars ? `，已写的 ${keptChars} 字存为草稿，继续时可以接着写` : ''}`
             )
             break
           }
+          // 断网、模型出错等：同样先保住已写的内容，再报告原因
+          if (keptChars) memoryRepo.add(bookId, 'review', `第 ${chapterNo} 章写作中断，已写的 ${keptChars} 字已存为草稿`, 2)
           throw err
         } finally {
           this.ctrl = null

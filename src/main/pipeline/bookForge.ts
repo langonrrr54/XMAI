@@ -34,7 +34,7 @@ export async function generateConcepts(req: ConceptRequest): Promise<ConceptOpti
           : P.conceptUserPrompt({ ...req, count })
       }
     ],
-    { purpose: 'planner', maxTokens: 3000, temperature: auto ? 1.0 : 0.95 }
+    { purpose: 'planner',  temperature: auto ? 1.0 : 0.95 }
   )
   const options = (Array.isArray(data) ? data : data.options || []).filter((o) => o?.title)
   if (!options.length) throw new Error('未解析到有效的选题方案，请重试')
@@ -89,7 +89,7 @@ interface RawBible {
 async function chatJsonWithRetry<T>(
   settings: ReturnType<typeof loadSettings>['model'],
   messages: { role: 'system' | 'user'; content: string }[],
-  opts: { purpose: 'planner' | 'writer' | 'summarizer' | 'judge'; maxTokens: number; temperature?: number },
+  opts: { purpose: 'planner' | 'writer' | 'summarizer' | 'judge'; temperature?: number },
   attempts = 3
 ): Promise<T> {
   let lastErr: unknown = null
@@ -98,7 +98,6 @@ async function chatJsonWithRetry<T>(
       const res = await chat(settings, messages, {
         purpose: opts.purpose,
         temperature: opts.temperature ?? 0.8,
-        maxTokens: opts.maxTokens,
         json: true
       })
       return extractJson<T>(res.content)
@@ -131,7 +130,7 @@ export async function generateBible(bookId: string): Promise<number> {
       { role: 'system', content: P.bibleSystem(book.workType, book.genre) },
       { role: 'user', content: P.conceptToBiblePrompt(concept, book) }
     ],
-    { purpose: 'planner', maxTokens: 10000 }
+    { purpose: 'planner'}
   )
   bibleRepo.clear(bookId)
 
@@ -174,8 +173,11 @@ export async function generateBible(bookId: string): Promise<number> {
       locked: true
     })
   }
+  // 同一个名字只登记一次：模型有时把同一样东西既列进势力又列进地点（「安息殡仪馆」），
+  // 登记成两条后，摘要更新时只会改其中一条，另一条一直停在建书时的样子
+  const taken = (name: string): boolean => !!bibleRepo.getByName(bookId, name.trim())
   for (const c of b.characters || []) {
-    if (!c?.name) continue
+    if (!c?.name || taken(c.name)) continue
     const content = [
       c.role ? `身份：${c.role}` : '',
       c.profile || '',
@@ -201,14 +203,14 @@ export async function generateBible(bookId: string): Promise<number> {
     })
   }
   for (const f of b.factions || []) {
-    if (!f?.name) continue
+    if (!f?.name || taken(f.name)) continue
     bibleRepo.upsert({ bookId, kind: 'faction', name: f.name, content: [f.profile || '', f.motive ? `动机：${f.motive}` : ''].filter(Boolean).join('\n'), importance: 3 })
   }
   for (const l of b.locations || []) {
-    if (l?.name) bibleRepo.upsert({ bookId, kind: 'location', name: l.name, content: l.profile || '', importance: 2 })
+    if (l?.name && !taken(l.name)) bibleRepo.upsert({ bookId, kind: 'location', name: l.name, content: l.profile || '', importance: 2 })
   }
   for (const it of b.items || []) {
-    if (it?.name) bibleRepo.upsert({ bookId, kind: 'item', name: it.name, content: it.profile || '', importance: 3 })
+    if (it?.name && !taken(it.name)) bibleRepo.upsert({ bookId, kind: 'item', name: it.name, content: it.profile || '', importance: 3 })
   }
   for (const [i, r] of (b.rules || []).entries()) {
     if (r?.trim()) bibleRepo.upsert({ bookId, kind: 'rule', name: `硬设定 ${i + 1}`, content: r, importance: 5, locked: true })
@@ -280,7 +282,7 @@ export async function generateVolumeOutline(bookId: string): Promise<number> {
       { role: 'system', content: P.volumeOutlineSystem() },
       { role: 'user', content: P.volumeOutlinePrompt(book, digest) }
     ],
-    { purpose: 'planner', maxTokens: 6000 }
+    { purpose: 'planner'}
   )
   const rawVolumes = Array.isArray(data) ? data : data.volumes || []
   const volumes = rawVolumes.filter((v) => v?.title)
@@ -382,7 +384,7 @@ export async function generateShortStructure(bookId: string): Promise<OutlineNod
       { role: 'system', content: P.shortStructureSystem() },
       { role: 'user', content: P.shortStructurePrompt(book, digest, conceptText) }
     ],
-    { purpose: 'planner', maxTokens: 2500 }
+    { purpose: 'planner'}
   )
   const beats = (s.beats || [])
     .filter((b) => b?.summary)
@@ -496,7 +498,7 @@ export async function generateChapterOutlines(bookId: string, fromChapter: numbe
         })
       }
     ],
-    { purpose: 'planner', maxTokens: 6000 }
+    { purpose: 'planner'}
   )
   let list: RawChapterOutlineItem[] = (Array.isArray(data) ? data : data.chapters || []).filter((c) => c?.title) as RawChapterOutlineItem[]
   if (!list.length) {

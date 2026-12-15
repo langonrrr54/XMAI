@@ -52,15 +52,20 @@ function startStub() {
       const body = raw ? JSON.parse(raw) : {}
       if (body.stream) return sse(res, BODY)
       if (body.model === 'stub-planner') return reply(res, 200, chatOk(JSON.stringify({ chapters: [{ title: '虎符', goal: '交出虎符', beats: ['推门', '对峙', '交符'] }] })))
-      if (body.model === 'stub-judge') {
+      const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+      // Review and fixing both go to the judge model. A fix request asks for the places to change.
+      const isFix = /指出.*修改的地方|original.*replacement/.test(system)
+      if (body.model === 'stub-judge' || isFix) {
+        if (isFix) {
+          state.fixCalls++
+          if (state.fix === 'fail') return reply(res, 500, { error: { message: 'stub failure' } })
+          // A fix is a list of exact replacements; this one appends a sentence to the chapter's last paragraph.
+          const lastLine = BODY.split('\n').pop()
+          return reply(res, 200, chatOk(JSON.stringify({ edits: [{ original: lastLine, replacement: `${lastLine}他说完便把虎符推了过去。` }] })))
+        }
         state.judgeCalls++
         if (state.review === 'fail') return reply(res, 500, { error: { message: 'stub failure' } })
         return reply(res, 200, chatOk(state.review === 'issues' ? REVIEW_ISSUES : REVIEW_CLEAN))
-      }
-      if (body.model === 'stub-writer') {
-        state.fixCalls++
-        if (state.fix === 'fail') return reply(res, 500, { error: { message: 'stub failure' } })
-        return reply(res, 200, chatOk(`${BODY}他说完便把虎符推了过去。`))
       }
       // summary / embedding / anything else: fail so each takes its own fallback path
       reply(res, 500, { error: { message: 'stub failure' } })
@@ -105,10 +110,13 @@ test('review failure keeps chapters pending, writing continues, and the run-end 
   bookRepo.create({ id: 'book', title: '审校降级测试', workType: 'novel', targetChapters: 3, wordsPerChapter: 100, styleProfile: null, concept: null })
 
   // Reviews fail during writing; the run-end pass succeeds once the judge recovers.
+  // A review now runs several passes at once, and counts as failed only when every pass fails.
+  // The judge recovers after the second chapter's review has failed, so the third chapter's review succeeds
+  // as a whole and that chapter needs no run-end review.
   stub.state.review = 'fail'
   let recovered = false
   writingRunner.on('event', (e) => {
-    if (e.phase === 'review-failed' && !recovered && e.message.includes('第 3 章')) {
+    if (e.phase === 'review-failed' && !recovered && e.message.includes('第 2 章')) {
       recovered = true
       stub.state.review = 'clean'
     }
@@ -118,8 +126,10 @@ test('review failure keeps chapters pending, writing continues, and the run-end 
   const chapters = chapterRepo.list('book', true)
   assert.deepEqual(chapters.map((c) => c.chapterNo), [1, 2, 3])
   assert.ok(chapters.every((c) => c.content.includes('陈舟')))
-  // Each failed review was logged, and the run-end pass then reviewed all three.
-  for (const no of [1, 2, 3]) assert.ok(memoryRepo.list('book').some((m) => m.content.includes(`第 ${no} 章审校未完成`)))
+  // The failed reviews were logged, and the run-end pass then reviewed those chapters.
+  for (const no of [1, 2]) assert.ok(memoryRepo.list('book').some((m) => m.content.includes(`第 ${no} 章审校未完成`)), `chapter ${no} review failure was logged`)
+  assert.ok(!memoryRepo.list('book').some((m) => m.content.includes('第 3 章审校未完成')), 'the third review succeeded and was not logged as failed')
+  assert.equal(reviewed(chapters[2]), true, 'the third chapter was reviewed while it was written')
   assert.ok(chapters.every(reviewed), 'run-end pass should mark every chapter reviewed')
 
   // Manual review from the editor must still surface a real failure.
@@ -148,8 +158,10 @@ test('a failed automatic fix keeps the original text and does not stop writing',
   // Original text is untouched and the chapters stay pending review for the run-end pass.
   assert.ok(chapters.every((c) => !c.content.includes('推了过去')))
   assert.ok(chapters.some((c) => memoryRepo.list('book').some((m) => m.content.includes(`第 ${c.chapterNo} 章自动修稿未完成`))))
-  // The judge reports issues again in the run-end pass, so the chapters are reviewed but still flagged.
-  assert.ok(chapters.every(reviewed))
+  // The judge reports the same problems again in the run-end pass and the fix fails again.
+  // A chapter whose problems are still in the text must NOT be marked as reviewed: it stays pending
+  // so the writer can see it needs attention.
+  assert.ok(chapters.every((c) => !reviewed(c)), 'chapters with unfixed problems stay pending review')
 })
 
 test('editing the text clears the reviewed mark; a successful review sets it', async (t) => {

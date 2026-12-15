@@ -28,11 +28,22 @@ import {
   outlineRepo,
   providerRepo,
   publishRepo,
+  reviewIssueRepo,
   volumeSummaryRepo,
   memoryRepo
 } from '../db/repo'
 import { getDataDir, getDbFilePath, persistNow } from '../db/database'
-import { getActiveProviderId, loadSettings, saveSettings } from '../settings'
+import {
+  changeDataDir,
+  dataDirSize,
+  defaultDataDir,
+  getDataDir as getResolvedDataDir,
+  isCustomDataDir,
+  listDrives,
+  resetDataDir
+} from '../dataLocation'
+import { loadSettings, saveSettings } from '../settings'
+import { applyWindowTheme } from '../theme'
 import { chat, embedDetailed, listModels, normalizeBaseUrl } from '../llm/client'
 import {
   generateBible,
@@ -45,19 +56,24 @@ import { writeChapter, rewriteChapter } from '../pipeline/chapterWriter'
 import { writingRunner } from '../pipeline/runner'
 import { runTask, taskCenter } from '../tasks'
 import { updater } from '../updater'
+import { loadCachedHeat, readGenreHeat } from '../genreHeat'
 import { buildChapterContext } from '../memory/context'
 import { ensureAllIndexesFresh, rebuildBookIndex, retrieve } from '../memory/retriever'
 import {
   checkConsistency,
+  checkEnding,
   deAiRewrite,
+  ensureChapterEnding,
   extractStyle,
   fixChapter,
   issuesToFix,
   persistDigest,
+  reviewNoteChapterNo,
+  reviewOneChapter,
   summarizeChapter
 } from '../memory/memoryService'
 import { exportBook } from '../exporter'
-import { generateCover, importCover, readCoverAsDataUrl } from '../cover/generator'
+import { importCover, readCoverAsDataUrl } from '../cover/coverImage'
 import { activateProvider, createProvider, listProviders, removeProvider, updateProvider } from '../providers'
 import { fanqie } from '../publish/fanqie'
 import {
@@ -69,6 +85,16 @@ import {
   tagVocabulary
 } from '../publish/tags'
 import type { RawCapture } from '../publish/fanqie'
+import {
+  listSpeechProviders,
+  removeSpeechProvider,
+  saveSpeechProvider,
+  setActiveSpeech,
+  speechVoices,
+  synthesizeActive,
+  testSpeech
+} from '../speech/speechStore'
+import type { SpeechProviderKind } from '../speech/speechService'
 
 function broadcast(channel: string, payload: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -94,6 +120,25 @@ export function registerIpc(): void {
   ipcBound = true
 
   /* ---------------- app ---------------- */
+  /**
+   * 题材热度：读番茄公开排行榜，看每种题材现在有多少人在读。
+   * 一天以内读过就直接用上次的结果（refresh = true 时重新读）。读全部榜单要两三分钟，所以走任务中心
+   */
+  handle('app:genreHeat', async (refresh) => {
+    const cached = loadCachedHeat()
+    if (cached && refresh !== true) return cached
+    return runTask(
+      { kind: 'genreHeat', title: '读取番茄题材热度', total: 38 },
+      async (task) => {
+        taskCenter.update(task.id, { phase: 'reading', message: '正在打开番茄排行榜…' })
+        return {
+          result: await readGenreHeat((done, total) => taskCenter.update(task.id, { progress: Math.round((done / total) * 100), message: `正在读取题材榜单（${done}/${total}）` })),
+          message: '题材热度已更新'
+        }
+      }
+    )
+  })
+
   handle('app:info', () => {
     const archLabel =
       process.arch === 'x64'
@@ -111,8 +156,10 @@ export function registerIpc(): void {
           : 'Linux'
     return {
       version: app.getVersion(),
-      dataDir: getDataDir(),
+      dataDir: getResolvedDataDir(),
       dbPath: getDbFilePath(),
+      customDataDir: isCustomDataDir(),
+      defaultDataDir: defaultDataDir(),
       platform: process.platform,
       arch: process.arch,
       platformLabel: `${osLabel} · ${archLabel}`,
@@ -122,14 +169,81 @@ export function registerIpc(): void {
   handle('app:openDataDir', async () => {
     await shell.openPath(getDataDir())
   })
+  /**
+   * 更改数据目录的位置。
+   * 弹出文件夹选择框；moveData 为 true 时把现有书库一起复制过去（核对无误后才切换，原数据保留）。
+   * 更改后需要重启软件才生效。
+   */
+  handle('app:changeDataDir', async (moveData) => {
+    const picked = await dialog.showOpenDialog({
+      title: moveData ? '选择新的数据目录（现有数据会一起移动过去）' : '选择新的数据目录（请选择一个空文件夹）',
+      defaultPath: getDataDir(),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (picked.canceled || !picked.filePaths.length) return null
+    const result = changeDataDir(picked.filePaths[0], moveData === true)
+    return { ...result, custom: true }
+  })
+  /** 恢复默认的数据目录位置（不移动、不删除任何数据） */
+  handle('app:resetDataDir', async () => {
+    const { response } = await dialog.showMessageBox({
+      type: 'question',
+      buttons: ['恢复默认', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      message: '恢复到默认的数据目录？',
+      detail: `软件将改用默认位置的数据目录：\n${defaultDataDir()}\n\n现在这个目录里的数据不会被删除，重启软件后生效。`
+    })
+    if (response !== 0) return null
+    return { ...resetDataDir(), custom: false }
+  })
+  /** 这台电脑上的各个盘和剩余空间（用来提示某个位置放不放得下书库） */
+  handle('app:listDrives', () => listDrives())
+  /** 书库目前占用的空间 */
+  handle('app:dataDirSize', () => dataDirSize())
+  /** 打开文件夹选择框，只返回选中的路径（不移动任何东西）。用户取消时返回 null */
+  handle('app:pickFolder', async (defaultPath?: string) => {
+    const picked = await dialog.showOpenDialog({
+      title: '选择书库的位置',
+      defaultPath: defaultPath || getDataDir(),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (picked.canceled || !picked.filePaths.length) return null
+    return picked.filePaths[0]
+  })
+  /** 把书库移到指定的文件夹：书库一起复制过去，核对无误后才切换，原来的数据保留。重启后生效 */
+  handle('app:moveDataDirTo', (target: string) => ({ ...changeDataDir(String(target), true), custom: true }))
+  /** 打开 Windows 的语音设置页（添加更多语音用）。只打开这一个系统页面 */
+  handle('app:openSpeechSettings', () => shell.openExternal('ms-settings:regionlanguage'))
   handle('app:openPath', async (p) => {
     const target = String(p)
     if (fs.existsSync(target)) await shell.openPath(target)
   })
+  /** 自绘标题栏上的窗口按钮：最小化 / 最大化或还原 / 关闭 */
+  const windowOf = (): BrowserWindow | null => BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0] || null
+  handle('app:winMinimize', () => {
+    windowOf()?.minimize()
+  })
+  handle('app:winToggleMaximize', () => {
+    const win = windowOf()
+    if (!win) return false
+    if (win.isMaximized()) win.unmaximize()
+    else win.maximize()
+    return win.isMaximized()
+  })
+  handle('app:winClose', () => {
+    windowOf()?.close()
+  })
+  handle('app:winIsMaximized', () => !!windowOf()?.isMaximized())
 
   /* ---------------- settings ---------------- */
   handle('settings:get', () => loadSettings())
-  handle('settings:save', (patch) => saveSettings(patch as never))
+  handle('settings:save', (patch) => {
+    const saved = saveSettings(patch as never)
+    // 主题改了：窗口标题栏/边框和底色跟着换，不用重启
+    if ((patch as { ui?: { theme?: string } } | undefined)?.ui?.theme) applyWindowTheme(saved.ui.theme)
+    return saved
+  })
   handle('settings:models', async (override) => {
     const base = loadSettings().model
     const model = override ? { ...base, ...(override as object) } : base
@@ -139,11 +253,17 @@ export function registerIpc(): void {
         taskCenter.update(task.id, { phase: 'request', message: '正在请求供应商…' })
         const list = await listModels(model)
         // 拉取成功后存进供应商记录：下次打开表单直接可选用，不用重新拉取。
-        // 未保存过的表单没有记录，界面会在保存时带上列表（通过 fetchedModels 字段）。
-        const providerId = (override as { providerId?: string } | undefined)?.providerId || getActiveProviderId()
+        // 未保存过的新表单没有记录，界面会在保存时带上列表（通过 fetchedModels 字段），
+        // 所以只在明确传了 providerId（编辑已保存的供应商）时才写库；
+        // 以前这里没传就写到当前启用的供应商，会把正在用的供应商的模型分工改成新表单里的
+        // 每个模型的能力（思考档、最大输出）也一起存下，请求时照它用
+        const providerId = (override as { providerId?: string } | undefined)?.providerId
         if (providerId && providerRepo.get(providerId)) {
           try {
-            providerRepo.update(providerId, { fetchedModels: list.slice(0, 500) })
+            providerRepo.update(providerId, {
+              fetchedModels: list.slice(0, 500).map((m) => m.id),
+              models: { ...model.models, modelAbilities: list.slice(0, 500) }
+            })
           } catch (err) {
             console.warn('[ipc] 保存模型列表失败', err)
           }
@@ -152,6 +272,26 @@ export function registerIpc(): void {
       }
     )
   })
+  /* ---------------- 朗读语音（在线真人发音） ---------------- */
+  /** 已配置的语音服务和当前启用的是哪一家 */
+  handle('speech:list', () => listSpeechProviders())
+  /** 某家服务可选的音色 */
+  handle('speech:voices', (kind: string) => speechVoices(kind as never))
+  /** 保存一家服务的配置。密钥留空表示沿用已保存的 */
+  handle('speech:save', (input) => saveSpeechProvider(input as never))
+  handle('speech:remove', (kind: string) => removeSpeechProvider(kind as never))
+  /** 选择用哪一家：留空表示用 Windows 自带的语音 */
+  handle('speech:setActive', (kind: string) => setActiveSpeech(kind as never))
+  /** 试听：返回一段音频（mp3），界面直接播放 */
+  handle('speech:test', async (input: { kind: string; apiKey?: string; apiKey2?: string; appId?: string; baseUrl?: string; voice?: string }) =>
+    testSpeech(input.kind as SpeechProviderKind, input)
+  )
+  /** 朗读面板逐句调用：把一句话合成为音频 */
+  handle('speech:synthesize', async (text: string, rate: number, volume: number) => {
+    const audio = await synthesizeActive(text, rate, volume)
+    return { audio: Buffer.from(audio.data).toString('base64'), mimeType: audio.mimeType }
+  })
+
   handle('settings:test', async (override) => {
     const base = loadSettings().model
     const model = { ...base, ...((override as object) || {}) }
@@ -166,7 +306,8 @@ export function registerIpc(): void {
       taskCenter.update(task.id, { phase: 'chat', message: '正在发送测试请求…' })
       const res = await chat(model, [{ role: 'user', content: '请只回复两个字：可用' }], {
         model: model.models.default,
-        maxTokens: 32,
+        // 会先思考的模型（如 deepseek-v4-1-flash）连"回复两个字"也要先思考几十上百个字，
+        // 以前只给 32，思考还没结束额度就用完了，测试结果时好时坏。512 够它想完再回答
         temperature: 0,
         retries: 1,
         timeoutMs: 40000
@@ -363,11 +504,6 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
         workType === 'short' ? '结构/设定' : '大纲/设定'
       }生成中断：${(err as Error).message}。可在作品页重试。`
     }
-    try {
-      await generateCover(book.id, false)
-    } catch (err) {
-      console.warn('[ipc] 自动封面失败', err)
-    }
     const final = bookRepo.get(book.id)!
     broadcast('pipeline:event', {
       type: warning ? 'error' : 'done',
@@ -403,11 +539,6 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
           : clampNumber(data.wordsPerChapter, NOVEL_WORDS_PER_CHAPTER.fallback, NOVEL_WORDS_PER_CHAPTER.min, NOVEL_WORDS_PER_CHAPTER.max),
       status: 'writing'
     })
-    try {
-      await generateCover(book.id, false)
-    } catch {
-      /* 忽略 */
-    }
     return bookRepo.get(book.id)
   })
 
@@ -639,7 +770,7 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     const book = bookRepo.get(chapter.bookId)
     if (book) {
       try {
-        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, next)
+        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, next, [], chapter.bookId)
         await persistDigest(book, id, chapter.chapterNo, digest)
       } catch (err) {
         console.warn('[ipc] 去AI味后重建记忆失败', err)
@@ -668,7 +799,7 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     const book = bookRepo.get(chapter.bookId)
     if (book) {
       try {
-        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, backup.content)
+        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, backup.content, [], chapter.bookId)
         await persistDigest(book, id, chapter.chapterNo, digest)
       } catch (err) {
         console.warn('[ipc] 回滚后重建记忆失败', err)
@@ -757,7 +888,7 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
             processed++
             // 正文变了，摘要、检索词和人物状态要按新正文重建，否则后续写作用的是旧正文的记忆
             try {
-              const digest = await summarizeChapter(chapter.chapterNo, chapter.title, result.text)
+              const digest = await summarizeChapter(chapter.chapterNo, chapter.title, result.text, [], chapter.bookId)
               await persistDigest(book, chapter.id, chapter.chapterNo, digest)
             } catch (memErr) {
               console.warn('[ipc] 批量去AI味后重建记忆失败', chapter.chapterNo, memErr)
@@ -797,7 +928,7 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
       },
       async (task) => {
         taskCenter.update(task.id, { phase: 'summary', message: '正在生成摘要与事实…' })
-        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, chapter.content)
+        const digest = await summarizeChapter(chapter.chapterNo, chapter.title, chapter.content, [], chapter.bookId)
         taskCenter.update(task.id, { phase: 'persist', message: '正在写入记忆库…' })
         await persistDigest(book, chapter.id, chapter.chapterNo, digest)
         return { result: chapterRepo.get(String(id)), message: '摘要与状态已写入记忆库' }
@@ -827,9 +958,14 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
           beats: []
         })
         taskCenter.update(task.id, { phase: 'checking', message: '正在逐条比对设定…' })
-        const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
-        // 审校完成就打标记，章节列表显示「已审校」；正文之后再被修改时标记自动失效
-        chapterRepo.markReviewed(chapter.id)
+        const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo, undefined, undefined, book.id)
+        // 结尾写完了没有，单独问一遍：整章审校对这一项不总是看得出来。这一步只审不改，
+        // 所以发现没写完时不补写，只把它作为一条问题报出来
+        const ending = await checkEnding(book, chapter, chapter.content)
+        if (!ending.finished) issues.unshift({ type: 'logic', severity: 'high', description: `这一章没有写完：${ending.reason || '正文停在了半截'}`, evidence: '', suggestion: '接着把结尾写完。可以用「审校并修稿」，软件会照着大纲安排的结尾接着写' })
+        // 只有没审出任何问题，才打上"已审校"。审出了问题的章节保持"待审校"，
+        // 否则会出现标着已审校、问题却还留在正文里的情况。正文之后再被修改时标记自动失效
+        if (!issues.length) chapterRepo.markReviewed(chapter.id)
         return {
           result: issues,
           message: issues.length ? `发现 ${issues.length} 个问题` : '未发现明显冲突'
@@ -853,47 +989,54 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
         bookId: book.id
       },
       async (task) => {
-        const pending = chapterRepo.pendingReview(id)
-        taskCenter.update(task.id, { total: pending.length, message: `共 ${pending.length} 章待审校` })
+        const total = chapterRepo.pendingReview(id).length
+        taskCenter.update(task.id, { total, message: `共 ${total} 章待审校` })
         const errors: { chapterNo: number; error: string }[] = []
         let reviewed = 0
-        for (const chapter of pending) {
-          if (taskCenter.get(task.id)?.status === 'cancelled') break
-          taskCenter.update(task.id, {
-            phase: 'checking',
-            message: `正在审校第 ${chapter.chapterNo} 章…`,
-            detail: `${reviewed + errors.length + 1}/${pending.length}`
-          })
-          try {
-            const pack = await buildChapterContext({
-              book,
-              chapterNo: chapter.chapterNo,
-              chapterTitle: chapter.title,
-              outline: chapter.outline,
-              beats: []
+        let fixed = 0
+        /** 已经自动修过稿的章节：修过的要再审一遍，但每章只修一次 */
+        const fixedOnce = new Set<string>()
+        // 最多两遍：第一遍审校并修稿，第二遍复审修过的章节
+        for (let round = 0; round < 2; round++) {
+          for (const chapter of chapterRepo.pendingReview(id)) {
+            if (taskCenter.get(task.id)?.status === 'cancelled') break
+            if (round === 1 && !fixedOnce.has(chapter.id)) continue
+            const done = reviewed + errors.length + (round === 1 ? fixedOnce.size : 0)
+            taskCenter.update(task.id, {
+              phase: 'checking',
+              message: round === 1 ? `正在复审第 ${chapter.chapterNo} 章…` : `正在审校第 ${chapter.chapterNo} 章…`,
+              detail: `${Math.min(done + 1, total)}/${total}`
             })
-            const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
-            const serious = issues.filter((i) => i.severity !== 'low')
-            if (serious.length) {
-              memoryRepo.add(
-                book.id,
-                'review',
-                `${book.workType === 'short' ? '短故事' : `第${chapter.chapterNo}章`}审校：${serious.map((i) => i.description).join('；')}`,
-                2
-              )
+            try {
+              const result = await reviewOneChapter(book, chapter, (message) => taskCenter.update(task.id, { message }))
+              if (result === 'reviewed') {
+                reviewed++
+              } else if (result === 'fixed') {
+                fixedOnce.add(chapter.id)
+                fixed++
+              } else if (!fixedOnce.has(chapter.id)) {
+                // 第一遍就没修好。修过之后复审仍有问题的，在第二遍结束时再算
+                errors.push({ chapterNo: chapter.chapterNo, error: '审校发现了问题，但没能自动修好' })
+              }
+            } catch (err) {
+              errors.push({ chapterNo: chapter.chapterNo, error: (err as Error).message })
             }
-            chapterRepo.markReviewed(chapter.id)
-            reviewed++
-          } catch (err) {
-            errors.push({ chapterNo: chapter.chapterNo, error: (err as Error).message })
+          }
+          if (taskCenter.get(task.id)?.status === 'cancelled') break
+        }
+        // 修过一次、复审仍有问题的章节
+        for (const chapter of chapterRepo.pendingReview(id)) {
+          if (fixedOnce.has(chapter.id) && !errors.some((e) => e.chapterNo === chapter.chapterNo)) {
+            errors.push({ chapterNo: chapter.chapterNo, error: '自动修稿后复审仍有问题' })
           }
         }
         bookRepo.touch(book.id)
+        const remaining = chapterRepo.pendingReview(id).length
         return {
-          result: { reviewed, failed: errors.length, remaining: chapterRepo.pendingReview(id).length, errors },
+          result: { reviewed, fixed, failed: errors.length, remaining, errors },
           message: errors.length
-            ? `已审校 ${reviewed} 章，${errors.length} 章审校未完成`
-            : `已审校 ${reviewed} 章`
+            ? `已审校 ${reviewed} 章${fixed ? `，自动修稿 ${fixed} 章` : ''}，${errors.length} 章仍有问题（保持待审校）`
+            : `已审校 ${reviewed} 章${fixed ? `，自动修稿 ${fixed} 章` : ''}`
         }
       }
     )
@@ -905,7 +1048,8 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     if (!chapter) throw new Error('章节不存在')
     const book = bookRepo.get(chapter.bookId)
     if (!book) throw new Error('书籍不存在')
-    const minLevel: 'high' | 'medium' = level === 'high' ? 'high' : 'medium'
+    // "只修严重" 只修 high；"一键自动修稿"（medium）把低等级的小毛病也一起修掉
+    const minLevel: 'high' | 'low' = level === 'high' ? 'high' : 'low'
 
     type ReviewFixResult = {
       chapter: Chapter | null
@@ -931,25 +1075,50 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
           outline: chapter.outline,
           beats: []
         })
+        // 先确认这一章的结尾是写完的。整章审校对"没有写完"不总是看得出来，所以单独检查一遍；
+        // 没写完就接着写完。已经写好的部分不动，新写的只接在后面
+        let text = chapter.content
+        taskCenter.update(task.id, { phase: 'ending', message: '正在确认结尾是否完整…' })
+        try {
+          const ending = await ensureChapterEnding(book, chapter, text)
+          if (ending.content !== text) {
+            text = ending.content
+            taskCenter.update(task.id, { phase: 'ending', message: ending.note })
+          }
+        } catch (err) {
+          taskCenter.update(task.id, { phase: 'ending', message: `确认结尾未完成：${(err as Error).message}` })
+        }
         taskCenter.update(task.id, { phase: 'checking', message: '正在审校…' })
-        const issues = await checkConsistency(chapter.content, pack.factsDigest, book.workType, chapter.chapterNo)
+        const issues = await checkConsistency(text, pack.factsDigest, book.workType, chapter.chapterNo, undefined, undefined, book.id)
         const targets = issuesToFix(issues, minLevel)
         if (!targets.length) {
+          if (text !== chapter.content) {
+            // 结尾补上了，没有别的要改：保存补好的正文
+            chapterRepo.upsert({
+              bookId: book.id,
+              chapterNo: chapter.chapterNo,
+              volumeNo: chapter.volumeNo,
+              title: chapter.title,
+              content: text,
+              // 补写的内容还没有经过审校，不打"已审校"
+              status: chapter.status === 'published' ? 'published' : chapter.status
+            })
+          }
           const clean: ReviewFixResult = { chapter: chapterRepo.get(chapterId), issues, fixed: false, fixedCount: 0 }
-          return { result: clean, message: '没有需要修改的问题' }
+          return { result: clean, message: text !== chapter.content ? '结尾没有写完，已接着写完' : '没有需要修改的问题' }
         }
 
         taskCenter.update(task.id, { phase: 'fixing', message: `正在修改 ${targets.length} 个问题…` })
-        const fixed = await fixChapter(chapter.content, targets)
-        if (!fixed || fixed.length < chapter.content.length * 0.6) {
+        const fixed = await fixChapter(text, targets)
+        if (!fixed || fixed === text) {
           const kept: ReviewFixResult = {
             chapter: chapterRepo.get(chapterId),
             issues,
             fixed: false,
             fixedCount: 0,
-            warning: '修稿结果异常，已保留原正文'
+            warning: '这些问题没法通过小改动修好，已保留原正文。可以手动修改'
           }
-          return { result: kept, message: '修稿结果异常，已保留原正文' }
+          return { result: kept, message: '没能自动修改，已保留原正文' }
         }
         chapterRepo.upsert({
           bookId: book.id,
@@ -957,12 +1126,13 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
           volumeNo: chapter.volumeNo,
           title: chapter.title,
           content: fixed,
-          status: 'reviewed'
+          // 修过的正文要再审一遍才算审校过，所以这里不打"已审校"，留给下一次审校确认
+          status: chapter.status === 'published' ? 'published' : chapter.status
         })
         const updated = chapterRepo.get(chapterId)!
         taskCenter.update(task.id, { phase: 'memory', message: '正在重建摘要与记忆…' })
         try {
-          const digest = await summarizeChapter(updated.chapterNo, updated.title, updated.content)
+          const digest = await summarizeChapter(updated.chapterNo, updated.title, updated.content, [], updated.bookId)
           await persistDigest(book, chapterId, updated.chapterNo, digest)
         } catch (err) {
           console.warn('[ipc] 修稿后重建记忆失败', err)
@@ -1070,6 +1240,29 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     foreshadowRepo.resolve(String(bookId), String(name))
     return foreshadowRepo.list(String(bookId))
   })
+  // 既定事实：让用户能看到软件记下了哪些"不能违背的事实"，记错的可以删掉
+  handle('memory:facts', (bookId) => memoryRepo.factsPage(String(bookId)))
+  handle('memory:removeFact', (bookId, id) => {
+    memoryRepo.removeFact(String(id))
+    return memoryRepo.factsPage(String(bookId))
+  })
+  // 审校记录：哪一章审出了什么问题。界面上要能看到，不能只存在记忆里
+  handle('memory:reviewNotes', (bookId) =>
+    memoryRepo.reviewNotes(String(bookId)).map((n) => ({
+      ...n,
+      chapterNo: reviewNoteChapterNo(n.content)
+    }))
+  )
+  // 还没解决的审校问题。每条可以由用户手动标为已处理，也可以重新打开
+  handle('review:openIssues', (bookId) => reviewIssueRepo.openOfBook(String(bookId)))
+  handle('review:resolveIssue', (bookId, id) => {
+    reviewIssueRepo.resolve(String(id))
+    return reviewIssueRepo.openOfBook(String(bookId))
+  })
+  handle('review:reopenIssue', (bookId, id) => {
+    reviewIssueRepo.reopen(String(id))
+    return reviewIssueRepo.openOfBook(String(bookId))
+  })
   handle('memory:extractStyle', (sample) => {
     const text = String(sample)
     return runTask(
@@ -1126,23 +1319,11 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     return exportBook(id, fmt, target)
   })
 
-  /* ---------------- cover ---------------- */
-  handle('cover:generate', async (bookId, useAi, variant) => {
-    const id = String(bookId)
-    const ai = useAi !== false
-    const v = Number(variant) || 0
-    return runTask(
-      { kind: 'cover', title: ai ? '生成 AI 封面' : '生成封面', bookId: id, refId: id },
-      async (task) => {
-        taskCenter.update(task.id, { phase: 'cover', message: ai ? '正在请求绘图模型…' : '正在排版本地模板…' })
-        const r = await generateCover(id, ai, v)
-        return {
-          result: { path: r.path, dataUrl: r.dataUrl, mode: r.mode },
-          message: `封面完成（${r.mode}）`
-        }
-      }
-    )
-  })
+  /* ---------------- cover ----------------
+   * 软件不再自己生成封面（封面在番茄那边生成）。这里只留下两件事：
+   * - read：读出一本书的封面图片，给书库和发布中心显示
+   * - pick：把一张现成的图片（例如在番茄生成的封面）用作这本书的封面
+   */
   handle('cover:read', (bookId) => readCoverAsDataUrl(String(bookId)))
   handle('cover:pick', async (bookId) => {
     const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]

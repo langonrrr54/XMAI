@@ -9,7 +9,33 @@ const api: XmApi = {
   app: {
     info: () => invoke('app:info'),
     openDataDir: () => invoke('app:openDataDir'),
-    openPath: (p) => invoke('app:openPath', p)
+    openPath: (p) => invoke('app:openPath', p),
+    changeDataDir: (moveData) => invoke('app:changeDataDir', moveData),
+    resetDataDir: () => invoke('app:resetDataDir'),
+    listDrives: () => invoke('app:listDrives'),
+    dataDirSize: () => invoke('app:dataDirSize'),
+    pickFolder: (defaultPath) => invoke('app:pickFolder', defaultPath),
+    moveDataDirTo: (target) => invoke('app:moveDataDirTo', target),
+    openSpeechSettings: () => invoke('app:openSpeechSettings'),
+    genreHeat: (refresh) => invoke('app:genreHeat', refresh === true),
+    winMinimize: () => invoke('app:winMinimize'),
+    winToggleMaximize: () => invoke('app:winToggleMaximize'),
+    winClose: () => invoke('app:winClose'),
+    winIsMaximized: () => invoke('app:winIsMaximized'),
+    onWinMaximized: (cb) => {
+      const h = (_e: Electron.IpcRendererEvent, maximized: boolean) => cb(maximized)
+      ipcRenderer.on('app:winMaximized', h)
+      return () => ipcRenderer.removeListener('app:winMaximized', h)
+    }
+  },
+  speech: {
+    list: () => invoke('speech:list'),
+    voices: (kind) => invoke('speech:voices', kind),
+    save: (input) => invoke('speech:save', input),
+    remove: (kind) => invoke('speech:remove', kind),
+    setActive: (kind) => invoke('speech:setActive', kind),
+    test: (input) => invoke('speech:test', input),
+    synthesize: (text, rate, volume) => invoke('speech:synthesize', text, rate, volume)
   },
   settings: {
     get: () => invoke('settings:get'),
@@ -76,6 +102,12 @@ const api: XmApi = {
     foreshadowing: (bookId) => invoke('memory:foreshadowing', bookId),
     addForeshadowing: (input) => invoke('memory:addForeshadowing', input),
     resolveForeshadowing: (bookId, name) => invoke('memory:resolveForeshadowing', bookId, name),
+    facts: (bookId) => invoke('memory:facts', bookId),
+    removeFact: (bookId, id) => invoke('memory:removeFact', bookId, id),
+    reviewNotes: (bookId) => invoke('memory:reviewNotes', bookId),
+    openIssues: (bookId) => invoke('review:openIssues', bookId),
+    resolveIssue: (bookId, id) => invoke('review:resolveIssue', bookId, id),
+    reopenIssue: (bookId, id) => invoke('review:reopenIssue', bookId, id),
     extractStyle: (sample) => invoke('memory:extractStyle', sample),
     contextPreview: (bookId, chapterNo) => invoke('memory:contextPreview', bookId, chapterNo)
   },
@@ -83,7 +115,6 @@ const api: XmApi = {
     book: (bookId, format, saveAs) => invoke('export:book', bookId, format, saveAs)
   },
   cover: {
-    generate: (bookId, useAi, variant) => invoke('cover:generate', bookId, useAi, variant),
     read: (bookId) => invoke('cover:read', bookId),
     pick: (bookId) => invoke('cover:pick', bookId)
   },

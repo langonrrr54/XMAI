@@ -1,9 +1,12 @@
 import { app, BrowserWindow, clipboard, dialog, Menu, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { backupDaily, closeDatabase, initDatabase } from './db/database'
+import { pathToFileURL } from 'node:url'
+import { backupIfDue, closeDatabase, initDatabase } from './db/database'
 import { registerIpc } from './ipc'
 import { fanqie } from './publish/fanqie'
+import { applyWindowTheme, currentWindowBg } from './theme'
+import { loadSettings } from './settings'
 import { updater } from './updater'
 
 const isDev = !app.isPackaged
@@ -59,7 +62,9 @@ function createWindow(): BrowserWindow {
     minHeight: 720,
     show: false,
     title: '熊喵AI写作',
-    backgroundColor: '#0a0c11',
+    backgroundColor: currentWindowBg(),
+    // 标题栏自绘（见界面顶部那一条 TitleBar）：底色和窗口按钮都跟着主题走
+    titleBarStyle: 'hidden',
     autoHideMenuBar: true,
     ...(appIconPath() ? { icon: appIconPath() } : {}),
     webPreferences: {
@@ -72,6 +77,13 @@ function createWindow(): BrowserWindow {
   })
 
   win.once('ready-to-show', () => win.show())
+  // 最大化状态变了（双击标题栏、按 Win+↑ 等）：告诉界面换按钮图标
+  win.on('maximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('app:winMaximized', true)
+  })
+  win.on('unmaximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('app:winMaximized', false)
+  })
   attachContextMenu(win)
 
   // 开发期自检：XM_SMOKE=1 时截图并记录渲染进程报错，然后退出
@@ -86,7 +98,9 @@ function createWindow(): BrowserWindow {
           const evalFile = process.env.XM_SMOKE_EVAL_FILE
           const evalCode = evalFile && fs.existsSync(evalFile) ? fs.readFileSync(evalFile, 'utf-8') : process.env.XM_SMOKE_EVAL
           if (evalCode) {
-            await win.webContents.executeJavaScript(evalCode, true)
+            const result = await win.webContents.executeJavaScript(evalCode, true)
+            // 自检脚本返回的文字结果写进日志（仅开发自检用），不必靠截图判断
+            if (typeof result === 'string' && result) console.log(`[smoke] result\n${result}\n[smoke] result end`)
             await new Promise((r) => setTimeout(r, Number(process.env.XM_SMOKE_WAIT || 3000)))
           }
           const img = await win.webContents.capturePage()
@@ -143,7 +157,13 @@ if (!app.requestSingleInstanceLock()) {
       app.quit()
       return
     }
-    backupDaily()
+    // 标题栏/窗口边框的深浅跟着上次选的主题走（窗口创建前先设好，打开时不闪）
+    try {
+      applyWindowTheme(loadSettings().ui?.theme)
+    } catch {
+      /* 设置读不到就用默认深色 */
+    }
+    backupIfDue()
     // 启动时自动对齐索引：换了向量模型也不用用户手动重建
     void (async () => {
       try {
@@ -161,17 +181,32 @@ if (!app.requestSingleInstanceLock()) {
         console.warn('[memory] 启动索引检查失败', err)
       }
     })()
-    setInterval(backupDaily, 30 * 60 * 1000)
+    setInterval(backupIfDue, 30 * 60 * 1000)
     registerIpc()
+    // 开发自检：XM_MAIN_SCRIPT 指向一个主进程脚本时，启动后直接运行它，然后退出。
+    // 用来在软件内部（能用已保存的模型配置）跑检查，不需要给界面加测试专用的接口
+    if (process.env.XM_MAIN_SCRIPT && fs.existsSync(process.env.XM_MAIN_SCRIPT)) {
+      void (async () => {
+        try {
+          await import(pathToFileURL(path.resolve(process.env.XM_MAIN_SCRIPT!)).href)
+        } catch (err) {
+          console.error('[main-script] failed', err)
+        } finally {
+          // XM_MAIN_SCRIPT_WAIT=1：脚本导出了一个 done 函数时，等它返回的承诺完成之后再退出。
+          // 用来跑耗时较长的实测（写一章要十几分钟），脚本启动任务后不会马上结束
+          const done = process.env.XM_MAIN_SCRIPT_WAIT ? (globalThis as { __xmMainScriptDone?: Promise<void> }).__xmMainScriptDone : undefined
+          void (done || Promise.resolve()).finally(() => setTimeout(() => app.quit(), 500))
+        }
+      })()
+      return
+    }
     mainWindow = createWindow()
-    fanqie.setParent(mainWindow)
     // 启动 8 秒后静默检查更新（不打扰用户，有新版才提示）
     updater.scheduleAutoCheck(8000)
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
         mainWindow = createWindow()
-        if (mainWindow) fanqie.setParent(mainWindow)
       }
     })
   })

@@ -14,8 +14,13 @@ export function cnStatus(s: string): string {
   const m: Record<string, string> = {
     planned: '待写',
     drafted: '已生成',
-    reviewed: '已审校',
+    // 章节状态里的 reviewed 表示"正文已定稿"；"已审校 / 待审校"这个说法只留给审校标记，
+    // 否则同一行会出现"已审校 · 待审校"这样互相矛盾的两个标签
+    reviewed: '已定稿',
     published: '已发布',
+    // 伏笔的状态
+    open: '未回收',
+    resolved: '已回收',
     pending: '待处理',
     success: '成功',
     failed: '失败',

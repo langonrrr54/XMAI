@@ -28,6 +28,7 @@ export default function MemoryTab({
   const dataVersion = useApp((s) => s.dataVersion)
   const [fs, setFs] = useState<Foreshadowing[]>([])
   const [volumes, setVolumes] = useState<VolumeSummary[]>([])
+  const [facts, setFacts] = useState<{ total: number; items: { id: string; content: string; chapterNo: number }[] }>({ total: 0, items: [] })
   const [q, setQ] = useState('')
   const [hits, setHits] = useState<Hit[]>([])
   const [searching, setSearching] = useState(false)
@@ -39,10 +40,25 @@ export default function MemoryTab({
   const [style, setStyle] = useState<StyleProfile | null>(book.styleProfile)
 
   const load = useCallback(async () => {
-    const [f, v] = await Promise.all([window.api.memory.foreshadowing(book.id), window.api.memory.volumes(book.id)])
+    const [f, v, factsPage] = await Promise.all([
+      window.api.memory.foreshadowing(book.id),
+      window.api.memory.volumes(book.id),
+      window.api.memory.facts(book.id)
+    ])
     setFs(f)
     setVolumes(v)
+    setFacts(factsPage)
   }, [book.id])
+
+  const removeFact = async (id: string): Promise<void> => {
+    if (!window.confirm('删掉这条事实？后面的章节就不会再看到它。')) return
+    try {
+      setFacts(await window.api.memory.removeFact(book.id, id))
+      onChanged()
+    } catch (err) {
+      toast('error', `删除失败：${(err as Error).message}`)
+    }
+  }
 
   useEffect(() => {
     void load()
@@ -68,7 +84,7 @@ export default function MemoryTab({
     setRebuilding(true)
     try {
       const n = await window.api.memory.rebuild(book.id)
-      toast('success', `已重建 ${n} 章的记忆索引`)
+      toast('success', `已重新整理 ${n} 章的记忆`)
       onChanged()
     } catch (err) {
       toast('error', `重建失败：${(err as Error).message}`)
@@ -124,8 +140,8 @@ export default function MemoryTab({
   return (
     <div className="mx-auto max-w-[1100px] px-6 py-5">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <Stat value={overview?.chapterCount ?? 0} label="已索引章节" />
-        <Stat value={overview?.vectorCount ?? 0} label="记忆向量" />
+        <Stat value={overview?.chapterCount ?? 0} label="已记住的章节" />
+        <Stat value={overview?.vectorCount ?? 0} label="可查找的记忆条目" />
         <Stat value={`${overview?.openForeshadowing ?? 0}`} label="待回收伏笔" />
         <Stat value={fmtWords(overview?.wordCount ?? 0)} label="总字数" />
       </div>
@@ -133,9 +149,14 @@ export default function MemoryTab({
       <div className="mt-5 grid gap-4 lg:grid-cols-[1.1fr_0.9fr]">
         <div className="panel p-4">
           <div className="mb-2.5 flex items-center justify-between">
-            <div className="section-title">长程记忆检索</div>
-            <button className="btn-ghost btn-sm" disabled={rebuilding} onClick={() => void rebuild()}>
-              {rebuilding ? <Loader2 size={12} className="animate-spin" /> : <Database size={12} />} 重建索引
+            <div className="section-title">在书里查找过去的情节</div>
+            <button
+              className="btn-ghost btn-sm"
+              disabled={rebuilding}
+              title="把每一章的摘要重新整理一遍。正常使用不需要点；章节内容改动很多或查找结果明显不对时可以用"
+              onClick={() => void rebuild()}
+            >
+              {rebuilding ? <Loader2 size={12} className="animate-spin" /> : <Database size={12} />} 重新整理记忆
             </button>
           </div>
           <div className="flex gap-2">
@@ -153,7 +174,7 @@ export default function MemoryTab({
           <div className="mt-3 space-y-2">
             {hits.length === 0 ? (
               <p className="py-6 text-center text-[11.5px] text-fg/25">
-                混合检索会同时跑关键词（BM25）与向量相似度，命中的旧情节会按相关度排序。
+                输入一段话，比如某个人物或某件东西，软件会在已写的内容里找出相关的章节。
               </p>
             ) : (
               hits.map((h) => (
@@ -161,10 +182,8 @@ export default function MemoryTab({
                   <div className="flex items-center gap-2 text-[11.5px] text-fg/70">
                     <span className="text-accent/80">{h.refType === 'chapter' ? `第${h.chapterNo}章` : '设定'}</span>
                     <span className="truncate">{h.title}</span>
-                    <span className="ml-auto shrink-0 text-[10px] text-fg/25">{h.score.toFixed(3)}</span>
                   </div>
                   <p className="select-text mt-1 line-clamp-3 text-[11.5px] leading-relaxed text-fg/40">{h.text}</p>
-                  <div className="mt-1 text-[9.5px] text-fg/20">{h.sources.join(' · ')}</div>
                 </div>
               ))
             )}
@@ -221,6 +240,35 @@ export default function MemoryTab({
           </div>
 
           <div className="panel p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <div className="section-title">既定事实</div>
+              <span className="text-[11px] text-fg/35">
+                共 {facts.total} 条{facts.total > facts.items.length ? `，显示最近 ${facts.items.length} 条` : ''}
+              </span>
+            </div>
+            <p className="mb-2 text-[11px] leading-relaxed text-fg/30">
+              写作时这些会作为"不能违背的事实"交给 AI。记错的可以删掉，删掉后后面的章节不会再看到它。
+            </p>
+            {facts.items.length === 0 ? (
+              <p className="py-4 text-center text-[11.5px] text-fg/25">还没有记录事实。写完一章后会自动整理。</p>
+            ) : (
+              <div className="max-h-[300px] space-y-1 overflow-y-auto pr-1">
+                {facts.items.map((f) => (
+                  <div key={f.id} className="flex items-start gap-2 rounded-lg border border-line/6 bg-fg/[0.02] px-2.5 py-1.5">
+                    <div className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-fg/70">
+                      {f.chapterNo > 0 && <span className="mr-1.5 text-[10px] text-fg/30">第{f.chapterNo}章</span>}
+                      {f.content}
+                    </div>
+                    <button className="shrink-0 text-[10px] text-danger/70 hover:text-danger" onClick={() => void removeFact(f.id)}>
+                      删除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="panel p-4">
             <div className="mb-2.5 flex items-center justify-between">
               <div className="section-title">文风卡</div>
               <button
@@ -252,9 +300,9 @@ export default function MemoryTab({
       </div>
 
       <div className="panel mt-4 p-4">
-        <div className="section-title mb-2.5">分卷摘要（全书压缩史）</div>
+        <div className="section-title mb-2.5">各卷剧情概要</div>
         {volumes.length === 0 ? (
-          <p className="text-[11.5px] text-fg/25">每写完 10 章会自动汇总本卷摘要，用于跨越数百章后的上下文回忆。</p>
+          <p className="text-[11.5px] text-fg/25">每 100 章算一卷。写作时会自动把每一卷的剧情整理成一段概要，写到后面几章时，AI 靠这些概要记得前面的故事。</p>
         ) : (
           <div className="space-y-2">
             {volumes.map((v) => (

@@ -10,11 +10,14 @@ import {
   ShieldCheck,
   Sparkles,
   StickyNote,
-  Wand2
+  Volume2,
+  Wand2,
+  Square
 } from 'lucide-react'
-import type { Chapter, ConsistencyIssue } from '@shared/types'
+import type { Chapter, ConsistencyIssue, ReviewIssue } from '@shared/types'
 import { useApp } from '../store/useApp'
 import { Modal, Spinner } from '../components/ui'
+import { ACTIVE_SENTENCE_CLASS, ReadAloudPanel, useReadAloud } from '../components/ReadAloud'
 import { cnStatus, fmtTime } from '../lib/format'
 
 export default function ChapterEditor(): React.ReactNode {
@@ -46,6 +49,21 @@ export default function ChapterEditor(): React.ReactNode {
   const deAiBaseRef = useRef('')
   const [issues, setIssues] = useState<ConsistencyIssue[]>([])
   const [showIssues, setShowIssues] = useState(false)
+  /** 审校记下的备注（哪一次审校、发现了什么）。自动审校记下的问题之前在界面上看不到 */
+  const [notes, setNotes] = useState<{ id: string; chapterNo: number; content: string; createdAt: number }[]>([])
+  /** 这一章还没解决的审校问题。之后的审校会先复核它们，不会因为下一次没再提而消失 */
+  const [openIssues, setOpenIssues] = useState<ReviewIssue[]>([])
+  const [notesOpen, setNotesOpen] = useState(false)
+
+  const resolveIssue = async (id: string): Promise<void> => {
+    const id2 = bookId || chapter?.bookId
+    if (!id2) return
+    try {
+      setOpenIssues((await window.api.memory.resolveIssue(id2, id)).filter((i) => i.chapterNo === chapter?.chapterNo))
+    } catch (err) {
+      toast('error', `操作失败：${(err as Error).message}`)
+    }
+  }
   const [publishOpen, setPublishOpen] = useState(false)
   const [sideOpen, setSideOpen] = useState(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -72,6 +90,22 @@ export default function ChapterEditor(): React.ReactNode {
     // 有未保存修改时不因外部事件覆盖编辑器内容
     if (!dirtyRef.current) void load()
   }, [load, dataVersion])
+
+  useEffect(() => {
+    const id = bookId || chapter?.bookId
+    if (!id || !chapter) return
+    let cancelled = false
+    void Promise.all([window.api.memory.reviewNotes(id), window.api.memory.openIssues(id)])
+      .then(([list, open]) => {
+        if (cancelled) return
+        setNotes(list.filter((n) => n.chapterNo === chapter.chapterNo))
+        setOpenIssues(open.filter((i) => i.chapterNo === chapter.chapterNo))
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [bookId, chapter?.bookId, chapter?.chapterNo, dataVersion])
 
   const save = useCallback(
     async (silent = false): Promise<boolean> => {
@@ -154,6 +188,93 @@ export default function ChapterEditor(): React.ReactNode {
 
   const words = useMemo(() => content.replace(/\s+/g, '').length, [content])
 
+  /** 朗读模式：正文变成可高亮的视图，上方是朗读控制面板 */
+  const [aloudMode, setAloudMode] = useState(false)
+  const [aloudCollapsed, setAloudCollapsed] = useState(false)
+  const aloudRefs = useRef<Map<number, HTMLSpanElement | null>>(new Map())
+  const aloudScrollRef = useRef<HTMLDivElement | null>(null)
+  const aloud = useReadAloud({
+    text: content,
+    chapterKey: chapter?.id || '',
+    enabled: aloudMode,
+    onError: (message) => toast('error', message),
+    // 编辑器里不做跨章连读：每章是独立的编辑页面
+    onChapterEnded: () => false
+  })
+  // 正在读的时候正文被重写、修稿或采纳了去AI味：读的内容已经对不上，停止朗读
+  const contentWhileReading = useRef(content)
+  useEffect(() => {
+    if (contentWhileReading.current === content) return
+    contentWhileReading.current = content
+    if (aloudMode && (aloud.status === 'playing' || aloud.status === 'paused')) {
+      window.speechSynthesis.cancel()
+      toast('info', '正文已更新，朗读已停止。可以重新点击「播放」从头朗读')
+    }
+    // 只在正文变化时检查
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [content])
+  // 正在读的句子滚动到阅读区中间（只滚动编辑区自己，不动整个页面）
+  useEffect(() => {
+    if (!aloudMode || aloud.activeStart < 0) return
+    const id = window.requestAnimationFrame(() => {
+      const el = aloudRefs.current.get(aloud.activeStart)
+      const scroller = aloudScrollRef.current
+      if (!el || !scroller) return
+      const top = el.offsetTop - scroller.clientHeight / 2 + el.clientHeight / 2
+      scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    })
+    return () => window.cancelAnimationFrame(id)
+  }, [aloudMode, aloud.activeStart])
+
+  /** 把选中的文字和它在整章正文中的起始位置交给朗读控制器 */
+  const captureSelection = (): void => {
+    const sel = window.getSelection()
+    const selected = sel?.toString() || ''
+    if (!selected.trim() || !sel || sel.rangeCount === 0 || !aloudScrollRef.current?.contains(sel.anchorNode)) {
+      aloud.setSelection('', 0)
+      return
+    }
+    // 选中内容在正文中的位置 = 锚点所在句子的起始位置 + 锚点在这句里的偏移
+    const anchorSentence = sel.anchorNode?.parentElement?.closest('[data-sentence-at]')
+    const sentenceStart = anchorSentence ? Number(anchorSentence.getAttribute('data-sentence-at')) : 0
+    let offsetInSentence = 0
+    if (anchorSentence && sel.anchorNode) {
+      const range = sel.getRangeAt(0).cloneRange()
+      range.selectNodeContents(anchorSentence)
+      range.setEnd(sel.anchorNode, sel.anchorOffset)
+      offsetInSentence = range.toString().length
+    }
+    aloud.setSelection(selected, sentenceStart + offsetInSentence)
+  }
+
+  /** 鼠标点到的位置对应正文里的哪个字符（用来"从这里朗读"） */
+  const sentenceStartFromPoint = (x: number, y: number): number => {
+    const el = document.elementFromPoint(x, y)?.closest('[data-sentence-at]') as HTMLElement | null
+    if (!el) return 0
+    const at = Number(el.getAttribute('data-sentence-at'))
+    // 用一个零宽选区量出点中的位置在这句的第几个字
+    const range = document.caretRangeFromPoint?.(x, y)
+    if (range && el.contains(range.startContainer)) {
+      const probe = range.cloneRange()
+      probe.selectNodeContents(el)
+      probe.setEnd(range.startContainer, range.startOffset)
+      return at + probe.toString().length
+    }
+    return at
+  }
+  /** 右键菜单：朗读选中 / 从这里朗读 */
+  const [aloudMenu, setAloudMenu] = useState<{ x: number; y: number; hasSelection: boolean; from?: number } | null>(null)
+  useEffect(() => {
+    if (!aloudMenu) return
+    const close = (): void => setAloudMenu(null)
+    window.addEventListener('click', close)
+    window.addEventListener('scroll', close, true)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('scroll', close, true)
+    }
+  }, [aloudMenu])
+
   /**
    * 重写、修稿、去AI味这类操作要等模型跑一会儿。等待期间用户可能继续编辑正文，
    * 完成后如果直接用模型的结果覆盖编辑器，这几分钟的修改就丢了。
@@ -218,7 +339,7 @@ export default function ChapterEditor(): React.ReactNode {
     if (!chapter) return
     const tip =
       level === 'medium'
-        ? '将按审校结果自动修改正文（严重 + 中等），原文会被替换。继续？'
+        ? '将按审校结果自动修改正文（全部问题，含低等级的小毛病和排版），原文会被替换。继续？'
         : '将只按审校结果修改严重问题，原文会被替换。继续？'
     if (!window.confirm(tip)) return
     if (!(await flush())) return
@@ -405,17 +526,45 @@ export default function ChapterEditor(): React.ReactNode {
             <span>{isShort ? '短故事 · 全文' : `第 ${chapter.chapterNo} 章`}</span>
             <span>·</span>
             <span>{words} 字</span>
-            <span>·</span>
-            <span>{cnStatus(chapter.status)}</span>
-            {/* 状态已是「已审校」时不重复显示；只提醒还没审、或改过之后需要重审的情况 */}
-            {chapter.status !== 'planned' && chapter.wordCount > 0 && (chapter.reviewDoneAt || 0) === 0 && (
+            {/* 审校状态只有一个说法，避免"已定稿 · 待审校"这样互相矛盾的两个标签并排。
+                还有没解决的问题时不说"已审校"，否则会和下面的"N 个问题未解决"互相矛盾 */}
+            {chapter.status !== 'planned' && chapter.wordCount > 0 && (
               <>
                 <span>·</span>
-                <span className="text-warn">{dirty ? '有修改，待重审' : '待审校'}</span>
+                {(chapter.reviewDoneAt || 0) > 0 && openIssues.length === 0 ? (
+                  dirty ? (
+                    <span className="text-warn">有修改，保存后需要重新审校</span>
+                  ) : (
+                    <span className="text-ok">已审校</span>
+                  )
+                ) : (
+                  <span className="text-warn">待审校</span>
+                )}
+              </>
+            )}
+            {chapter.status === 'published' && (
+              <>
+                <span>·</span>
+                <span>已发布</span>
               </>
             )}
             <span>·</span>
             <span>{saving ? '保存中…' : dirty ? '有未保存修改' : `已保存 ${fmtTime(savedAt)}`}</span>
+            {openIssues.length > 0 ? (
+              <>
+                <span>·</span>
+                <button className="text-warn hover:underline" onClick={() => setNotesOpen(true)}>
+                  {openIssues.length} 个问题未解决
+                </button>
+              </>
+            ) : notes.length > 0 ? (
+              <>
+                <span>·</span>
+                <button className="text-fg/50 hover:text-fg" onClick={() => setNotesOpen(true)}>
+                  审校记录 {notes.length} 条
+                </button>
+              </>
+            ) : null}
           </div>
         </div>
         <div className="flex items-center gap-1.5">
@@ -447,31 +596,122 @@ export default function ChapterEditor(): React.ReactNode {
           <button className="btn-ghost btn-sm" onClick={() => void save()}>
             <Save size={13} /> 保存
           </button>
+          <button
+            className={aloudMode ? 'btn-ghost btn-sm border border-accent/40 text-accent' : 'btn-ghost btn-sm'}
+            title={aloudMode ? '退出朗读，回到编辑' : '朗读正文'}
+            onClick={() => setAloudMode(!aloudMode)}
+          >
+            {aloudMode ? <Square size={13} /> : <Volume2 size={13} />} {aloudMode ? '退出朗读' : '朗读'}
+          </button>
           <button className="btn-primary btn-sm" onClick={() => setPublishOpen(true)}>
             <Send size={13} /> 发布
           </button>
         </div>
       </header>
 
+      {/* 朗读模式：控制面板 + 可高亮的正文。朗读时不影响正文内容，点「退出朗读」回到编辑 */}
+      {aloudMode && chapter && (
+        <ReadAloudPanel controller={aloud} collapsed={aloudCollapsed} onToggleCollapsed={() => setAloudCollapsed(!aloudCollapsed)} />
+      )}
+
       <div className="flex min-h-0 flex-1">
         <div className="min-w-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[760px] px-8 py-8">
-            <textarea
-              className="novel-editor min-h-[70vh] w-full resize-none border-0 bg-transparent text-fg/90 outline-none placeholder:text-fg/15"
-              placeholder="正文为空。可以点右上角「重写」让 AI 生成，或直接手写。"
-              value={content}
-              onChange={(e) => {
-                setContent(e.target.value)
-                setDirty(true)
-              }}
-              spellCheck={false}
-            />
+            {aloudMode && chapter ? (
+              <div
+                ref={aloudScrollRef}
+                className="select-text whitespace-pre-wrap font-serif-cn text-[16px] leading-[2.1] text-fg/90"
+                onMouseUp={captureSelection}
+                onKeyUp={captureSelection}
+                onContextMenu={(e) => {
+                  // 右键：朗读选中的文字，或者从点到的位置开始朗读
+                  e.preventDefault()
+                  const sel = window.getSelection()
+                  const selected = sel?.toString().trim() || ''
+                  if (selected) {
+                    captureSelection()
+                    setAloudMenu({ x: e.clientX, y: e.clientY, hasSelection: true })
+                    return
+                  }
+                  // 点到了哪一句：用它结束位置作为起点
+                  const at = sentenceStartFromPoint(e.clientX, e.clientY)
+                  setAloudMenu({ x: e.clientX, y: e.clientY, hasSelection: false, from: at })
+                }}
+              >
+                {aloud.sentences.map((s) => (
+                  <span
+                    key={s.start}
+                    ref={(el) => {
+                      aloudRefs.current.set(s.start, el)
+                    }}
+                    data-sentence-at={s.start}
+                    className={`transition-colors duration-150 ${s.start === aloud.activeStart ? ACTIVE_SENTENCE_CLASS : ''}`}
+                  >
+                    {s.text}
+                  </span>
+                ))}
+                {!aloud.sentences.length && <span className="text-fg/40">正文为空，没有可以朗读的内容。</span>}
+              </div>
+            ) : (
+              <textarea
+                className="novel-editor min-h-[70vh] w-full resize-none border-0 bg-transparent text-fg/90 outline-none placeholder:text-fg/15"
+                placeholder="正文为空。可以点右上角「重写」让 AI 生成，或直接手写。"
+                value={content}
+                onChange={(e) => {
+                  setContent(e.target.value)
+                  setDirty(true)
+                }}
+                spellCheck={false}
+              />
+            )}
             {stream && (
               <div className="mt-4 rounded-xl border border-accent/20 bg-accent/[0.04] p-3">
                 <div className="mb-1 flex items-center gap-2 text-[11px] text-accent/80">
                   <Sparkles size={12} /> AI 正在输出…
                 </div>
                 <div className="max-h-40 overflow-hidden font-serif-cn text-[12.5px] leading-relaxed text-fg/45">{stream.slice(-400)}</div>
+              </div>
+            )}
+
+            {/* 朗读视图的右键菜单 */}
+            {aloudMenu && (
+              <div
+                className="fixed z-[70] min-w-[150px] overflow-hidden rounded-xl border border-line/10 bg-panel py-1 shadow-2xl"
+                style={{ left: aloudMenu.x, top: aloudMenu.y }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {aloudMenu.hasSelection ? (
+                  <button
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-fg/85 hover:bg-fg/10"
+                    onClick={() => {
+                      aloud.playSelected()
+                      setAloudMenu(null)
+                    }}
+                  >
+                    <Volume2 size={13} /> 朗读选中
+                  </button>
+                ) : (
+                  <button
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-fg/85 hover:bg-fg/10"
+                    onClick={() => {
+                      aloud.playFrom(aloudMenu.from ?? 0)
+                      setAloudMenu(null)
+                    }}
+                  >
+                    <Volume2 size={13} /> 从这里朗读
+                  </button>
+                )}
+                {aloud.status !== 'idle' && (
+                  <button
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-fg/85 hover:bg-fg/10"
+                    onClick={() => {
+                      aloud.stop()
+                      setAloudMenu(null)
+                    }}
+                  >
+                    <Square size={12} /> 停止朗读
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -589,6 +829,51 @@ export default function ChapterEditor(): React.ReactNode {
         <p className="mt-3 text-[12px] leading-relaxed text-fg/60">
           {deAiMeta?.changed ? '请对照情节、人名和设定。采纳后会备份原稿。' : '改写内容与原文相同，或篇幅变化过大。已保留原文，可取消后重试。'}
         </p>
+      </Modal>
+
+      <Modal
+        open={notesOpen}
+        title="审校发现的问题"
+        subtitle={
+          openIssues.length > 0
+            ? `还有 ${openIssues.length} 个没有解决。改好正文后再审校，确认解决的会自动消失；不需要改的可以手动标为已处理`
+            : '之前发现的问题都已处理'
+        }
+        onClose={() => setNotesOpen(false)}
+        width="max-w-2xl"
+        footer={
+          <button className="btn-ghost" onClick={() => setNotesOpen(false)}>
+            关闭
+          </button>
+        }
+      >
+        {openIssues.length > 0 && (
+          <div className="mb-4 space-y-2.5">
+            {openIssues.map((i) => (
+              <div key={i.id} className="flex items-start gap-3 rounded-lg border border-warn/25 bg-warn/[0.05] px-3 py-2">
+                <div className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-fg/80">
+                  <span className="mr-1.5 text-[10.5px] text-warn">{i.severity === 'high' ? '严重' : i.severity === 'low' ? '轻微' : '中等'}</span>
+                  {i.description}
+                </div>
+                <button className="btn-ghost shrink-0 text-[11px]" onClick={() => void resolveIssue(i.id)}>
+                  标为已处理
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="space-y-2.5 text-[12.5px] leading-relaxed text-fg/60">
+          {notes.length === 0 ? (
+            <p className="text-fg/30">还没有审校记录</p>
+          ) : (
+            notes.map((n) => (
+              <div key={n.id} className="rounded-lg border border-line/8 bg-fg/[0.02] px-3 py-2">
+                <div className="mb-0.5 text-[10.5px] text-fg/35">{new Date(n.createdAt).toLocaleString('zh-CN', { hour12: false })}</div>
+                <div className="whitespace-pre-wrap">{n.content}</div>
+              </div>
+            ))
+          )}
+        </div>
       </Modal>
 
       <Modal

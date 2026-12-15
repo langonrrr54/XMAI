@@ -23,7 +23,6 @@ import OutlineTab from '../components/OutlineTab'
 import BibleTab from '../components/BibleTab'
 import MemoryTab from '../components/MemoryTab'
 import PublishPanel from '../components/PublishPanel'
-import CoverEditor from '../components/CoverEditor'
 import { cnStatus, fmtWords } from '../lib/format'
 
 type Tab = 'overview' | 'chapters' | 'outline' | 'bible' | 'memory' | 'publish'
@@ -58,7 +57,6 @@ export default function BookPage(): React.ReactNode {
   const [exportOpen, setExportOpen] = useState(false)
   const [exporting, setExporting] = useState<'' | 'txt' | 'epub'>('')
   const [coverSrc, setCoverSrc] = useState<string | null>(null)
-  const [coverOpen, setCoverOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
   const [editTitle, setEditTitle] = useState('')
   const [editSynopsis, setEditSynopsis] = useState('')
@@ -100,6 +98,22 @@ export default function BookPage(): React.ReactNode {
   useEffect(() => {
     void load()
   }, [load, dataVersion])
+
+  /** 选一张现成的图片（例如在番茄生成的封面）作为这本书的封面 */
+  const useCoverPicture = async (): Promise<void> => {
+    if (!bookId) return
+    try {
+      const picked = await window.api.cover.pick(bookId)
+      if (!picked) return
+      setCoverSrc(picked.dataUrl)
+      // 图片比番茄建议的小、或不是竖版 3:4 时，照样使用，但要提醒一句
+      if (picked.warning) toast('info', `已换上这张封面图片。注意：${picked.warning}`)
+      else toast('success', '已换上这张封面图片')
+      await refreshBooks()
+    } catch (err) {
+      toast('error', `换封面图片失败：${(err as Error).message}`)
+    }
+  }
 
   if (!bookId) {
     return <EmptyState title="还没有打开任何作品" desc="回到书库选择一本，或新建一本。" />
@@ -207,8 +221,9 @@ export default function BookPage(): React.ReactNode {
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <h1 className="truncate font-serif-cn text-[22px] font-semibold tracking-wide text-fg">{book.title}</h1>
-              <span className="rounded-md bg-fg/6 px-1.5 py-0.5 text-[10px] text-fg/45">
+              {/* 书名过长时在状态标记前截断；标记本身不压缩，否则长书名会把它挤出屏幕 */}
+              <h1 className="min-w-0 truncate font-serif-cn text-[22px] font-semibold tracking-wide text-fg">{book.title}</h1>
+              <span className="shrink-0 whitespace-nowrap rounded-md bg-fg/6 px-1.5 py-0.5 text-[10px] text-fg/45">
                 {isShort
                   ? '短故事'
                   : book.status === 'writing'
@@ -238,8 +253,9 @@ export default function BookPage(): React.ReactNode {
             <button className="btn-ghost btn-sm" onClick={() => setEditOpen(true)}>
               <Pencil size={13} /> 编辑
             </button>
-            <button className="btn-ghost btn-sm" onClick={() => setCoverOpen(true)}>
-              <ImageIcon size={13} /> 封面
+            {/* 封面在番茄那边生成。这里可以把生成好的封面图片放进软件，书库里显示的就是它 */}
+            <button className="btn-ghost btn-sm" title="选一张图片作为这本书的封面（例如在番茄生成的封面）" onClick={() => void useCoverPicture()}>
+              <ImageIcon size={13} /> 封面图片
             </button>
             <button className="btn-ghost btn-sm" onClick={() => setExportOpen(true)}>
               <Download size={13} /> 导出
@@ -513,16 +529,6 @@ export default function BookPage(): React.ReactNode {
           </p>
         </div>
       </Modal>
-
-      <CoverEditor
-        book={book}
-        open={coverOpen}
-        onClose={() => setCoverOpen(false)}
-        onChanged={async () => {
-          await load()
-          await refreshBooks()
-        }}
-      />
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowRight, UploadCloud } from 'lucide-react'
+import { ArrowLeft, ArrowRight, UploadCloud } from 'lucide-react'
 import { useApp } from '../store/useApp'
 import PublishPanel from '../components/PublishPanel'
 import { EmptyState } from '../components/ui'
@@ -10,8 +10,10 @@ export default function PublishPage(): React.ReactNode {
   const bookId = useApp((s) => s.bookId)
   const navigate = useApp((s) => s.navigate)
   const book = books.find((b) => b.id === bookId)
+  // 点「返回作品列表」后回到选书页；再点一本书就又进到发布面板
+  const [picking, setPicking] = useState(false)
 
-  if (!book) {
+  if (!book || picking) {
     return (
       <div className="mx-auto max-w-[1180px] px-8 py-7">
         <h1 className="font-serif-cn text-[24px] font-semibold tracking-wide text-fg">发布中心</h1>
@@ -35,7 +37,10 @@ export default function PublishPage(): React.ReactNode {
               <button
                 key={b.id}
                 className="group overflow-hidden rounded-2xl border border-line/8 bg-panel text-left transition hover:-translate-y-0.5 hover:border-accent/30 hover:shadow-xl hover:shadow-black/40"
-                onClick={() => navigate('publish', { bookId: b.id })}
+                onClick={() => {
+                  setPicking(false)
+                  navigate('publish', { bookId: b.id })
+                }}
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden bg-black/40">
                   <CoverThumb book={b} />
@@ -75,6 +80,13 @@ export default function PublishPage(): React.ReactNode {
     <div className="flex h-full flex-col">
       <div className="shrink-0 border-b border-line/6 px-6 py-4">
         <div className="flex items-center gap-2">
+          <button
+            className="btn-ghost btn-sm mr-1 shrink-0"
+            title="回到发布中心的作品列表"
+            onClick={() => setPicking(true)}
+          >
+            <ArrowLeft size={13} /> 返回
+          </button>
           <h1 className="font-serif-cn text-[19px] font-semibold tracking-wide text-fg">发布中心</h1>
           <span className="text-[11px] text-fg/25">《{book.title}》</span>
           <span className={`rounded px-1.5 py-0.5 text-[10px] ${book.workType === 'short' ? 'bg-accent/12 text-accent/90' : 'bg-fg/6 text-fg/45'}`}>

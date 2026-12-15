@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Loader2, Sparkles, Wand2 } from 'lucide-react'
+import { ArrowLeft, Check, Flame, Loader2, Sparkles, Wand2 } from 'lucide-react'
 import type { ConceptOption, WorkType } from '@shared/types'
 import { firstDraftCount } from '@shared/firstDraft'
 import { Field, Modal } from './ui'
@@ -18,11 +18,16 @@ const SHORT_STYLES = ['一次读完的反转', '细腻情感', '冷硬悬疑', '
 export default function NewBookWizard({
   open,
   workType,
-  onClose
+  onClose,
+  presetGenre,
+  presetAudience
 }: {
   open: boolean
   workType: WorkType
   onClose: () => void
+  /** 从题材热度页点"写这个"过来时，已经选好的题材和受众 */
+  presetGenre?: string
+  presetAudience?: string
 }): React.ReactNode {
   const isShort = workType === 'short'
   const [step, setStep] = useState<1 | 2 | 3>(1)
@@ -63,16 +68,16 @@ export default function NewBookWizard({
     }
   }, [open])
 
-  // 打开时按作品类型重置默认值
+  // 打开时按作品类型重置默认值。从题材热度页过来时，题材和受众用选好的那两个
   useEffect(() => {
     if (!open) return
     setIdea('')
-    setGenre(AUTO)
-    setAudience(AUTO)
+    setGenre(presetGenre || AUTO)
+    setAudience(presetAudience || AUTO)
     setStyleHint(AUTO)
     setTargetChapters(isShort ? 1 : 600)
     setWordsPerChapter(isShort ? 5000 : 2200)
-  }, [open, isShort])
+  }, [open, isShort, presetGenre, presetAudience])
 
   const requestOptions = async (instant: boolean): Promise<void> => {
     const auto = !idea.trim()
@@ -162,8 +167,8 @@ export default function NewBookWizard({
               ? '短故事只有一篇：确认后直接进入结构与成篇'
               : '选一个方向，可修改书名/简介/标签后再创建'
             : isShort
-              ? '人物设定 → 7 拍结构 → 封面，随后可一键成篇'
-              : '设定库 → 分卷大纲 → 首章细纲 → 封面，全自动完成'
+              ? '人物设定 → 7 拍结构，随后可一键成篇'
+              : '设定库 → 分卷大纲 → 首章细纲，全自动完成'
       }
       footer={
         step === 1 ? (
@@ -199,7 +204,7 @@ export default function NewBookWizard({
                   完全没想法？交给 AI 全自动
                 </div>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-fg/45">
-                  题材、受众、文风、书名、简介、标签、封面、设定与{isShort ? '故事结构' : '分卷大纲'}全部由 AI 决定，
+                  题材、受众、文风、书名、简介、标签、设定与{isShort ? '故事结构' : '分卷大纲'}全部由 AI 决定，
                   随后{isShort ? '写完整篇并审稿' : `试写前 ${firstDraftCount(workType, targetChapters)} 章并逐章审稿`}，完成后可在作品页阅读。
                 </p>
                 <div className="mt-1.5 text-[10.5px] text-fg/25">
@@ -234,13 +239,28 @@ export default function NewBookWizard({
 
           <div className="grid grid-cols-2 gap-3">
             <Field label="题材">
-              <select className="input" value={genre} onChange={(e) => setGenre(e.target.value)}>
-                {genres.map((g) => (
-                  <option key={g} value={g}>
-                    {g === AUTO ? '自动（AI 决定）' : g}
-                  </option>
-                ))}
-              </select>
+              <div className="flex gap-2">
+                <select className="input min-w-0 flex-1" value={genre} onChange={(e) => setGenre(e.target.value)}>
+                  {genres.map((g) => (
+                    <option key={g} value={g}>
+                      {g === AUTO ? '自动（AI 决定）' : g}
+                    </option>
+                  ))}
+                </select>
+                {/* 不知道写什么题材时，到左侧功能栏的"题材热度"看番茄排行榜上现在哪种题材读的人最多 */}
+                <button
+                  type="button"
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-line/10 bg-fg/[0.03] px-2.5 text-[12px] text-fg/60 transition hover:border-accent/40 hover:text-accent"
+                  title="看番茄排行榜上现在哪种题材读的人最多"
+                  onClick={() => {
+                    onClose()
+                    navigate('genreHeat')
+                  }}
+                >
+                  <Flame size={13} />
+                  哪种火
+                </button>
+              </div>
             </Field>
             <Field label="受众">
               <select className="input" value={audience} onChange={(e) => setAudience(e.target.value)}>
@@ -300,26 +320,42 @@ export default function NewBookWizard({
             </Field>
           ) : (
             <div className="grid grid-cols-2 gap-3">
-              <Field label="目标章节数" hint="番茄长篇通常 300~2000 章">
+              <Field label="目标章节数" hint="打算写多少章。几百章到上万章都可以，写作时的记忆会按篇幅自动安排">
                 <input
                   type="number"
                   className="input"
                   value={targetChapters}
                   min={10}
-                  max={5000}
+                  max={20000}
                   onChange={(e) => setTargetChapters(Number(e.target.value))}
                 />
               </Field>
-              <Field label="单章字数">
-                <input
-                  type="number"
-                  className="input"
-                  value={wordsPerChapter}
-                  min={800}
-                  max={8000}
-                  step={100}
-                  onChange={(e) => setWordsPerChapter(Number(e.target.value))}
-                />
+              <Field label="单章字数" hint="一章 2000~2500 字最合适，太短读者没看够，太长读着累">
+                <div className="flex flex-wrap items-center gap-2">
+                  {[2000, 2200, 2500].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`rounded-lg border px-3 py-2 text-[12px] transition ${
+                        wordsPerChapter === n
+                          ? 'border-accent/60 bg-accent/10 text-accent'
+                          : 'border-line/10 bg-fg/[0.03] text-fg/50 hover:text-fg'
+                      }`}
+                      onClick={() => setWordsPerChapter(n)}
+                    >
+                      {n} 字
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    className="input w-28"
+                    value={wordsPerChapter}
+                    min={800}
+                    max={8000}
+                    step={100}
+                    onChange={(e) => setWordsPerChapter(Number(e.target.value))}
+                  />
+                </div>
               </Field>
             </div>
           )}

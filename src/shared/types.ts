@@ -5,8 +5,9 @@
 
 export type BookStatus = 'planning' | 'writing' | 'paused' | 'completed'
 export type WorkType = 'novel' | 'short'
-export type ThemeMode = 'dark' | 'light'
-export type AccentColor = 'amber' | 'blue' | 'green' | 'violet' | 'rose' | 'cyan' | 'red'
+/** 界面主题：深色 / 浅色 / 午夜蓝 / 墨绿 / 樱粉 / 暖纸 */
+export type ThemeMode = 'dark' | 'light' | 'midnight' | 'forest' | 'sakura' | 'paper'
+export type AccentColor = 'amber' | 'blue' | 'green' | 'violet' | 'rose' | 'cyan' | 'red' | 'pink' | 'indigo' | 'orange'
 export type ChapterStatus = 'planned' | 'drafted' | 'reviewed' | 'published'
 export type BibleKind =
   | 'world'      // 世界观 / 时代 / 地理
@@ -116,7 +117,10 @@ export interface BibleEntry {
   importance: number
   locked: boolean
   updatedAt: number
+  /** 这条档案最后一次被更新的章号 */
   lastChapterNo: number
+  /** 这个人物或设定最后一次在正文里出场的章号 */
+  lastSeenChapterNo?: number
 }
 
 export interface OutlineNode {
@@ -159,6 +163,20 @@ export interface ConsistencyIssue {
   description: string
   evidence: string
   suggestion: string
+}
+
+/** 记在档案里的一条审校问题。每次审校都会先复核还没解决的，不会因为下一次没再提而消失 */
+export interface ReviewIssue {
+  id: string
+  bookId: string
+  chapterNo: number
+  type: string
+  severity: string
+  description: string
+  /** open：还没解决；closed：审校复核后关掉的，审校以后又报它会重新打开；resolved：用户手动标为已处理 */
+  status: 'open' | 'closed' | 'resolved'
+  createdAt: number
+  updatedAt: number
 }
 
 export interface MemoryOverview {
@@ -215,13 +233,34 @@ export interface ModelSettings {
     image: string
   }
   temperature: number
-  /** 单次最大输出。0 = 自动：不设上限，模型支持多少就用多少 */
-  maxTokens: number
+  /**
+   * 思考强度：有的模型回答前会先思考，思考得越久答得越稳、也越慢（审一章可能要想 3 分钟）。
+   * 按模型各设各的：key 是模型名，值是选的档（low/high/max……）；没有这个模型或值为空 = 跟随模型默认。
+   * 每个模型支持哪几档、各叫什么名字，软件从模型服务读出
+   */
+  reasoningEfforts?: Record<string, string>
   concurrency: number
   /** 服务商附加请求头，JSON 字符串 */
   extraHeaders: string
   /** 上次拉取到的可用模型列表（缓存，避免每次重开表单都要重新拉取） */
   fetchedModels?: string[]
+  /**
+   * 上次拉取到的各模型能力（缓存）：每个模型支持哪些思考档、最大输出多少。
+   * 输出上限用它：模型支持多少就是多少，软件不另外规定
+   */
+  modelAbilities?: ModelAbilities[]
+}
+
+/** 一个模型的能力，从模型服务读出 */
+export interface ModelAbilities {
+  /** 各模型的 id */
+  id: string
+  /** 这个模型最大的单次输出；服务没说时为 0 */
+  maxOutputTokens: number
+  /** 这个模型支持的思考强度档（如 low/high/max），服务没说或模型不思考时为空 */
+  efforts: string[]
+  /** 这个模型默认的思考强度；没说时为空 */
+  defaultEffort?: string
 }
 
 /** 一套已保存的供应商配置（可多套并存，切换即生效） */
@@ -230,7 +269,8 @@ export interface ProviderProfile {
   name: string
   baseUrl: string
   apiKey: string
-  models: ModelSettings['models']
+  /** 模型分工，加上跟它一起存的按模型思考强度（reasoningEfforts）和各模型的能力（modelAbilities） */
+  models: ModelSettings['models'] & { reasoningEfforts?: Record<string, string>; modelAbilities?: ModelAbilities[] }
   temperature: number
   maxTokens: number
   extraHeaders: string
@@ -239,19 +279,20 @@ export interface ProviderProfile {
   /** 上次拉取到的模型列表 */
   fetchedModels?: string[]
   /** 来源预设 id（custom / deepseek / openai ...） */
-  /** 来源预设 id（custom / deepseek / openai ...） */
   preset: string
   active: boolean
   createdAt: number
   updatedAt: number
 }
 
-export type ProviderInput = Omit<ProviderProfile, 'id' | 'active' | 'createdAt' | 'updatedAt'>
+export type ProviderInput = Omit<ProviderProfile, 'id' | 'active' | 'createdAt' | 'updatedAt'> & Partial<Pick<ProviderProfile, 'maxTokens'>>
 
 export interface AppSettings {
   model: ModelSettings
   fanqie: {
     writerUrl: string
+    /** 作者笔名：印在封面上，需要和番茄后台注册的笔名一致 */
+    penName: string
     autoPublish: boolean
     useApiReplay: boolean
     publishDelayMs: number
@@ -259,6 +300,8 @@ export interface AppSettings {
   writing: {
     autoReview: boolean
     consistencyCheck: boolean
+    /** 写完后自动去 AI 味：只改表达不改情节，原稿会备份。默认开启 */
+    autoDeAi?: boolean
     /** 上下文预算（tokens）；0 表示自动，由软件按书的篇幅决定 */
     contextBudget: number
   }
@@ -317,6 +360,46 @@ export interface PipelineStatus {
   message: string
   error: string
   startedAt: number
+  /** 正在写的这一章已经写出的字数（写正文时才有），进度条按它走 */
+  streamedChars?: number
+  /** 这本书一章的目标字数 */
+  wordsPerChapter?: number
+}
+
+/** 榜单上的一本书 */
+export interface RankBook {
+  title: string
+  author: string
+  /** 在读人数（万人） */
+  readers: number
+}
+
+/** 一种题材现在的热度：番茄排行榜上，这个题材的榜单前几本书一共有多少人在读 */
+export interface GenreHeat {
+  gender: 'male' | 'female'
+  /** 番茄排行榜的分类编号 */
+  id: number
+  /** 番茄上的分类名 */
+  name: string
+  /** 对应软件里新建书时可以选的题材 */
+  genre: string
+  /** 榜单前几本书的在读人数加起来（万人） */
+  heat: number
+  books: RankBook[]
+  /** 榜单的统计截止时间（番茄页面上写的） */
+  until?: string
+  /** 读不到这个榜单时说明原因 */
+  error?: string
+}
+
+/** 全部题材的热度，男频和女频各一份，按热度从高到低排 */
+export interface GenreHeatReport {
+  /** 读取时间 */
+  at: number
+  /** 榜单的统计截止时间 */
+  until: string
+  male: GenreHeat[]
+  female: GenreHeat[]
 }
 
 /** 后台任务类型：慢操作都走任务中心，便于跨页面显示进度 */
@@ -339,6 +422,7 @@ export type TaskKind =
   | 'test'
   | 'models'
   | 'tags'
+  | 'genreHeat'
   | 'publish'
   | 'publishTags'
   | 'replay'
@@ -371,7 +455,8 @@ export interface PipelineEvent {
   chapterNo?: number
   phase?: string
   message: string
-  progress?: { current: number; total: number }
+  /** 写到哪了：正在写第几章、一共几章、已经写完几章 */
+  progress?: { current: number; total: number; done?: number; streamedChars?: number; wordsPerChapter?: number }
   data?: unknown
   at?: number
 }
@@ -387,7 +472,8 @@ export interface GenerationResult {
 export interface TestModelResult {
   ok: boolean
   message: string
-  models?: string[]
+  /** 测试时拉取到的模型能力（名字、思考档、最大输出） */
+  models?: ModelAbilities[]
   latencyMs?: number
 }
 

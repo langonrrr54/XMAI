@@ -48,6 +48,46 @@ async function setup(t) {
 
 const blockText = (ctx, name) => (ctx.blocks.find((b) => b.label === name) || { content: '' }).content
 
+test('reviewing an earlier chapter does not hand the review what only happens in later chapters', async (t) => {
+  const { R, buildChapterContext } = await setup(t)
+  const book = R.bookRepo.create({ id: 'bk3', title: 'recheck', workType: 'novel', genre: 'g', synopsis: '', tags: [], targetChapters: 300, wordsPerChapter: 2000 })
+  for (const no of [1, 2, 3]) {
+    R.chapterRepo.upsert({ bookId: 'bk3', chapterNo: no, volumeNo: 1, title: `c${no}`, outline: '', content: `第${no}章正文`, status: 'drafted', summary: `第${no}章摘要` })
+  }
+  // The file is moved in chapter 2, and the order to deliver it is only given in chapter 3
+  R.bibleRepo.upsert({ bookId: 'bk3', kind: 'item', name: 'J字头档案', content: '三箱档案', importance: 3, state: { 位置: '铁柜' }, lastChapterNo: 2 })
+  R.bibleRepo.upsert({ bookId: 'bk3', kind: 'character', name: '曹主任', content: '命沈一舟下午三点独自送档', importance: 3, state: { 命令: '三点送档' }, lastChapterNo: 3 })
+  R.bibleRepo.upsert({ bookId: 'bk3', kind: 'item', name: 'J-217', content: '一份旧档案', importance: 4, state: { 位置: '铁柜' }, lastChapterNo: 3 })
+
+  const later = (await buildChapterContext({ book, chapterNo: 2, chapterTitle: 'c2', outline: '', beats: [] })).factsDigest
+  assert.ok(!later.includes('三点送档'), 'an order given in chapter 3 is not shown when chapter 2 is reviewed')
+  assert.ok(!later.includes('命沈一舟下午三点独自送档'), 'the profile text of that entry is not shown either')
+  assert.ok(!later.includes('第3章摘要'), 'the summary of a later chapter is not shown')
+  assert.ok(later.includes('J字头档案'), 'an entry recorded by chapter 2 is still shown')
+
+  // Writing the next chapter normally: everything recorded so far is available
+  const next = (await buildChapterContext({ book, chapterNo: 4, chapterTitle: 'c4', outline: '', beats: [] })).factsDigest
+  assert.ok(next.includes('三点送档'), 'when writing chapter 4 the current state is shown')
+  assert.ok(next.includes('第3章摘要'))
+})
+
+test('planning upcoming chapters sees where the main characters and important things stand', async (t) => {
+  const { R } = await setup(t)
+  const book = R.bookRepo.create({ id: 'bk2', title: 'plan', workType: 'novel', genre: 'g', synopsis: '', tags: [], targetChapters: 5000, wordsPerChapter: 100 })
+  R.chapterRepo.upsert({ bookId: 'bk2', chapterNo: 1, volumeNo: 1, title: 'c1', outline: '', content: 'body', status: 'drafted', summary: 'first' })
+  R.bibleRepo.upsert({ bookId: 'bk2', kind: 'character', name: '沈一舟', content: '主角', importance: 3, state: { 位置: '档案库房' }, lastChapterNo: 1 })
+  R.bibleRepo.upsert({ bookId: 'bk2', kind: 'character', name: '纪岚', content: '三年前失踪', importance: 3, state: { 生死: '失踪' }, lastChapterNo: 1 })
+  // Things created by the app have importance 3; an important one that has not been seen for long is still listed
+  R.bibleRepo.upsert({ bookId: 'bk2', kind: 'item', name: 'J-217', content: '一份旧档案', importance: 3, state: { 位置: '铁柜' }, lastChapterNo: 1 })
+  R.bibleRepo.upsert({ bookId: 'bk2', kind: 'item', name: '无名道具', content: '次要道具', importance: 3, state: {}, lastChapterNo: 1 })
+  R.chapterRepo.upsert({ bookId: 'bk2', chapterNo: 40, volumeNo: 1, title: 'c40', outline: '', content: 'body', status: 'drafted', summary: 'later' })
+  const { buildOutlineDigest } = await load('src/main/memory/context.ts')
+  const digest = buildOutlineDigest(book, 40)
+  assert.ok(digest.includes('【沈一舟】主角｜{"位置":"档案库房"}'), 'a character with the default importance is listed with the state')
+  assert.ok(digest.includes('生死'), 'a character who disappeared long ago is still listed')
+  assert.ok(!digest.includes('无名道具'), 'an unimportant thing last seen long ago is left out')
+})
+
 test('persisting a digest merges state and keeps the existing profile', async (t) => {
   const { R, M } = await setup(t)
   const book = R.bookRepo.create({ id: 'bk', title: '虎符', workType: 'novel', genre: '都市', synopsis: '', tags: [], targetChapters: 20, wordsPerChapter: 1000, status: 'writing' })
@@ -75,6 +115,57 @@ test('persisting a digest merges state and keeps the existing profile', async (t
   assert.ok(lin.content.includes('核心欲望：复仇'), 'the profile text is kept when the update has none')
   assert.equal(R.bibleRepo.getByName('bk', '虎符').kind, 'item')
   assert.equal(R.foreshadowRepo.open('bk').map((f) => f.name).join(), '黑衣人的身份')
+})
+
+test('something a character no longer has is removed from the archive when the summary says so', async (t) => {
+  const { R, M } = await setup(t)
+  const book = R.bookRepo.create({ id: 'bk', title: '虎符', workType: 'novel', genre: '都市', synopsis: '', tags: [], targetChapters: 20, wordsPerChapter: 1000, status: 'writing' })
+  R.bibleRepo.upsert({ bookId: 'bk', kind: 'character', name: '林策', content: '身份：主角', importance: 5, state: { 等级: '坛主', 持有物: '半块虎符', 关系: '与苏婉结盟' } })
+  const chapter = R.chapterRepo.upsert({ bookId: 'bk', chapterNo: 9, title: '交符', outline: '', content: '正文', status: 'drafted' })
+  // He hands the token over and falls out with Su Wan: the summary states the loss explicitly.
+  await M.persistDigest(book, chapter.id, 9, {
+    summary: '林策把半块虎符交给苏婉，两人就此决裂。',
+    keyEvents: ['林策交出虎符', '林策与苏婉决裂'],
+    stateUpdates: [{ kind: 'character', name: '林策', content: '', state: { 持有物: '无', 关系: '已失去' } }],
+    facts: [],
+    foreshadowPlanted: [],
+    foreshadowResolved: [],
+    nextHook: '',
+    searchTerms: ['林策', '苏婉']
+  })
+  const lin = R.bibleRepo.getByName('bk', '林策')
+  assert.equal(lin.state.持有物, '无', 'the lost item replaces the old value')
+  assert.equal(lin.state.关系, '已失去')
+  assert.equal(lin.state.等级, '坛主', 'state the update did not mention is kept')
+})
+
+test('the chapter a character was last seen in is recorded, even when nothing about them changed', async (t) => {
+  const { R, M } = await setup(t)
+  const book = R.bookRepo.create({ id: 'bk', title: '虎符', workType: 'novel', genre: '都市', synopsis: '', tags: [], targetChapters: 20, wordsPerChapter: 1000, status: 'writing' })
+  R.bibleRepo.upsert({ bookId: 'bk', kind: 'character', name: '林策', content: '身份：主角', importance: 5, state: { 等级: '坛主' }, lastChapterNo: 3 })
+  R.bibleRepo.upsert({ bookId: 'bk', kind: 'character', name: '老周', content: '马夫', importance: 3 })
+  const digest = (summary, keyEvents) => ({ summary, keyEvents, stateUpdates: [], facts: [], foreshadowPlanted: [], foreshadowResolved: [], nextHook: '', searchTerms: [] })
+  const upsertChapter = (no) => R.chapterRepo.upsert({ bookId: 'bk', chapterNo: no, title: `第${no}回`, outline: '', content: '正文', status: 'drafted' })
+
+  // Chapter 40 mentions Lin Ce but nothing about him changed.
+  let chapter = upsertChapter(40)
+  await M.persistDigest(book, chapter.id, 40, digest('林策在渡口等了一夜，老周没有来。', ['林策夜等渡口']))
+  let lin = R.bibleRepo.getByName('bk', '林策')
+  assert.equal(lin.lastChapterNo, 3, 'the archive itself was not updated')
+  assert.equal(lin.lastSeenChapterNo, 40, 'but the chapter he was last seen in is recorded')
+  assert.equal(R.bibleRepo.getByName('bk', '老周').lastSeenChapterNo, 40)
+
+  // Chapter 41 does not mention him: the last-seen chapter stays where it is.
+  chapter = upsertChapter(41)
+  await M.persistDigest(book, chapter.id, 41, digest('苏婉清点了人手。', ['苏婉清点人手']))
+  assert.equal(R.bibleRepo.getByName('bk', '林策').lastSeenChapterNo, 40, 'a chapter without him does not move the record')
+
+  // The writing context tells the model where he was last seen, not only where the archive was last updated.
+  const ctx = await (await load('src/main/memory/context.ts')).buildChapterContext({ book, chapterNo: 60, chapterTitle: '再会', outline: '林策再次见到老周', beats: [] })
+  const archive = ctx.blocks.find((b) => b.label.startsWith('人物与势力档案'))
+  assert.ok(archive, 'the archive is part of the context')
+  assert.match(archive.content, /林策[\s\S]*最近出现在第40章/, 'the context says where he was last seen')
+  assert.doesNotMatch(archive.content, /更新至第3章/)
 })
 
 test('a foreshadowing registered under a name that already exists is not duplicated', async (t) => {
@@ -191,10 +282,11 @@ test('with the automatic budget a longer book remembers more, without any settin
   R.volumeSummaryRepo.put('bk', 2, '【卷标02】' + '第2卷摘要：陆昭卷入宗门斗争。'.repeat(40))
   saveSettings({ writing: { contextBudget: 0 } })
   const ctx = await buildChapterContext({ book, chapterNo: 3, chapterTitle: '第三章', outline: '本章目标：继续追查', beats: ['追查'] })
-  assert.ok(blockText(ctx, '全书前情（分卷摘要）').includes('【卷标01】') && blockText(ctx, '全书前情（分卷摘要）').includes('【卷标02】'), 'with the automatic budget both volume summaries fit in full')
+  const story = blockText(ctx, '全书前情（分卷概要）') + blockText(ctx, '近期各卷详情')
+  assert.ok(story.includes('【卷标01】') && story.includes('【卷标02】'), 'with the automatic budget both volumes are part of the story so far')
 })
 
-test('with many volumes the most recent volume summaries are never the ones cut', async (t) => {
+test('with many volumes every volume keeps a short outline and the recent ones keep their full summary', async (t) => {
   const { R, buildChapterContext } = await setup(t)
   const book = R.bookRepo.create({ id: 'bk', title: '三十卷', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 3000, wordsPerChapter: 2000, status: 'writing' })
   // Each volume gets a unique marker so the check does not depend on parsing numbers.
@@ -203,13 +295,42 @@ test('with many volumes the most recent volume summaries are never the ones cut'
   }
 
   const ctx = await buildChapterContext({ book, chapterNo: 3001, chapterTitle: '第3001回', outline: '本章目标：继续追查', beats: ['追查'] })
-  const volumes = blockText(ctx, '全书前情（分卷摘要）')
-  const kept = []
-  for (let v = 1; v <= 30; v++) if (volumes.includes(`【卷标${String(v).padStart(2, '0')}】`)) kept.push(v)
-  assert.ok(kept.length < 30, 'the default budget should not fit all 30 volumes, otherwise this test proves nothing')
-  assert.ok(kept.includes(30), 'the latest volume must be kept')
-  assert.ok(kept.includes(29), 'the second latest volume must be kept')
-  assert.ok(!kept.includes(1), 'the oldest volume is the one that gets cut')
+  // A book of thousands of chapters has dozens of volumes: none of them may disappear from the story so far.
+  const outlines = blockText(ctx, '全书前情（分卷概要）')
+  for (let v = 1; v <= 30; v++) {
+    assert.ok(outlines.includes(`【卷标${String(v).padStart(2, '0')}】`), `volume ${v} has no outline in the story so far`)
+  }
+  const details = blockText(ctx, '近期各卷详情')
+  assert.ok(details.includes('【卷标30】'), 'the latest volume keeps its full summary')
+  assert.ok(details.includes('【卷标29】'), 'the second latest volume keeps its full summary')
+  assert.ok(details.length < outlines.length + details.length, 'the detailed block only covers the recent volumes')
+  // The outlines are short: thirty of them must not take over the context.
+  const outlineBlock = ctx.blocks.find((b) => b.label === '全书前情（分卷概要）')
+  assert.ok(outlineBlock.tokens < 5000, `the outlines took ${outlineBlock.tokens} tokens`)
+})
+
+test('in a very long book an event that keeps repeating can still be traced back to where it began', async (t) => {
+  const { R, buildChapterContext } = await setup(t)
+  const { retrieve } = await load('src/main/memory/retriever.ts')
+  const CHAPTERS = 5000
+  const book = R.bookRepo.create({ id: 'bk', title: '五千章', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: CHAPTERS, wordsPerChapter: 2000, status: 'writing' })
+  // The same two people meet again in every 100th chapter; the first meeting is in chapter 1.
+  for (let no = 1; no <= CHAPTERS; no++) {
+    const repeats = no % 100 === 1
+    R.chapterRepo.upsert({
+      bookId: 'bk', chapterNo: no, volumeNo: Math.ceil(no / 100), title: `第${no}回`, outline: '', content: '正文'.repeat(500), status: 'drafted',
+      summary: repeats ? `第${no}章：陆昭与沈青在渡口重逢，说起旧日约定。` : `第${no}章：陆昭继续赶路，线索${no}有了进展。`,
+      keyEvents: repeats ? ['陆昭沈青渡口重逢'] : [],
+      searchTerms: repeats ? ['陆昭', '沈青', '渡口重逢'] : ['陆昭', `线索${no}`]
+    })
+  }
+
+  const hits = await retrieve(book, '陆昭与沈青在渡口重逢，说起旧日约定', { topK: 8, currentChapterNo: CHAPTERS })
+  const numbers = hits.filter((h) => h.refType === 'chapter').map((h) => h.chapterNo)
+  assert.ok(numbers.includes(1), 'the chapter where it all began is among the memories, not pushed out by newer repeats')
+  assert.ok(numbers.includes(4901), 'the most recent repeat is still among the memories')
+  // The strongest matches stay in front; the origin follows them instead of taking first place.
+  assert.ok(numbers.indexOf(4901) < numbers.indexOf(1), 'the most recent repeat is ranked ahead of the origin')
 })
 
 test('preparing a chapter of a very long book stays fast and keeps the essentials', async (t) => {
@@ -241,4 +362,84 @@ test('preparing a chapter of a very long book stays fast and keeps the essential
   assert.ok(ctx.estimatedTokens <= Math.floor(32000 * 0.85), 'it still fits the default budget')
   // Generous limit: this runs on a dev machine, the point is that it does not grow with the book.
   assert.ok(elapsed < 5000, `preparing the context took ${elapsed}ms`)
+})
+
+test('chapters are placed in volumes automatically, so every part of a long book gets its own summary', async (t) => {
+  const { R } = await setup(t)
+  R.bookRepo.create({ id: 'bk', title: '五千章', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 5000, wordsPerChapter: 2000, status: 'writing' })
+  const volumeOf = (chapterNo) => {
+    R.chapterRepo.upsert({ bookId: 'bk', chapterNo, title: `第${chapterNo}回`, outline: '', content: '正文', status: 'drafted' })
+    return R.chapterRepo.getByNo('bk', chapterNo).volumeNo
+  }
+  assert.equal(volumeOf(1), 1, 'the book starts in volume 1')
+  assert.equal(volumeOf(100), 1, 'chapter 100 is still in volume 1')
+  assert.equal(volumeOf(101), 2, 'chapter 101 starts volume 2')
+  assert.equal(volumeOf(2500), 25)
+  assert.equal(volumeOf(5000), 50, 'chapter 5000 is in volume 50')
+  // Saving an existing chapter again never moves it to another volume.
+  R.chapterRepo.upsert({ bookId: 'bk', chapterNo: 101, content: '改过的正文', status: 'drafted' })
+  assert.equal(R.chapterRepo.getByNo('bk', 101).volumeNo, 2, 'an edited chapter stays in its volume')
+})
+
+test('an existing book written before volumes is split into volumes on upgrade, and its summary is kept', async (t) => {
+  const { R } = await setup(t)
+  const db = await load('src/main/db/database.ts')
+  R.bookRepo.create({ id: 'bk', title: '旧书', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 800, wordsPerChapter: 2000, status: 'writing' })
+  // Chapters as an older version stored them: all in volume 1.
+  for (const no of [1, 50, 150, 260, 370]) {
+    db.runRaw('INSERT INTO chapters(id,book_id,volume_no,chapter_no,title,outline,content,status,word_count,summary,key_events,search_terms,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [`ch_${no}`, 'bk', 1, no, `第${no}回`, '', '正文', 'drafted', 2, '', '[]', '[]', 1, 1])
+  }
+  R.volumeSummaryRepo.put('bk', 1, '【旧卷摘要】陆昭一路修炼。')
+  // Pretend the library was last saved by version 9, then run the upgrade.
+  db.runRaw("UPDATE meta SET value='9' WHERE key='schema_version'")
+  db.migrate()
+
+  const volumes = [1, 50, 150, 260, 370].map((no) => R.chapterRepo.getByNo('bk', no).volumeNo)
+  assert.deepEqual(volumes, [1, 1, 2, 3, 4], 'chapters are placed in volumes by chapter number')
+  const summaries = R.volumeSummaryRepo.list('bk').map((v) => v.volumeNo)
+  assert.ok(summaries.includes(4), 'the old summary is kept under the volume the book has reached')
+  assert.ok(R.volumeSummaryRepo.list('bk').some((v) => v.content.includes('旧卷摘要')), 'the summary text is not lost')
+})
+
+test('chapters that have summaries but no searchable entries get them filled in at startup', async (t) => {
+  const { R, buildChapterContext } = await setup(t)
+  const { ensureIndexFresh } = await load('src/main/memory/retriever.ts')
+  const book = R.bookRepo.create({ id: 'bk', title: '旧书', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 300, wordsPerChapter: 2000, status: 'writing' })
+  // Chapters written by an older version, or imported: they have summaries but no searchable entries.
+  for (const no of [1, 2, 3]) {
+    R.chapterRepo.upsert({ bookId: 'bk', chapterNo: no, title: `第${no}回`, outline: '', content: '正文', status: 'reviewed', summary: `第${no}章：陆昭追查父亲失踪的线索。` })
+  }
+  assert.equal(R.embeddingRepo.count('bk'), 0, 'the book starts with no searchable entries')
+
+  // The startup check fills them in.
+  const started = await ensureIndexFresh('bk')
+  assert.equal(started.rebuilt, true, 'the missing entries are filled in')
+  assert.equal(R.embeddingRepo.count('bk'), 3, 'one entry per chapter with a summary')
+  // A second check has nothing left to do.
+  assert.equal((await ensureIndexFresh('bk')).rebuilt, false)
+  void book
+  void buildChapterContext
+
+  // A book that has not been written yet is left alone.
+  R.bookRepo.create({ id: 'new', title: '新书', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 300, wordsPerChapter: 2000, status: 'writing' })
+  assert.equal((await ensureIndexFresh('new')).rebuilt, false, 'a book without chapters is not rebuilt')
+})
+
+test('before writing, missing entries are not filled in, so the writer does not have to wait for a long book', async (t) => {
+  const { R, buildChapterContext } = await setup(t)
+  const { ensureIndexFresh } = await load('src/main/memory/retriever.ts')
+  const book = R.bookRepo.create({ id: 'bk', title: '长书', workType: 'novel', genre: '玄幻', synopsis: '', tags: [], targetChapters: 5000, wordsPerChapter: 2000, status: 'writing' })
+  for (let no = 1; no <= 400; no++) {
+    R.chapterRepo.upsert({ bookId: 'bk', chapterNo: no, title: `第${no}回`, outline: '', content: '正文', status: 'reviewed', summary: `第${no}章：陆昭追查父亲失踪的线索，线索${no}有了进展。` })
+  }
+  // Before a chapter is written the entries are deliberately not filled in (startup does that in the background).
+  assert.equal((await ensureIndexFresh('bk', { fillMissing: false })).rebuilt, false)
+  assert.equal(R.embeddingRepo.count('bk'), 0, 'nothing is filled in before writing')
+
+  // Searching the story so far still works without those entries.
+  const ctx = await buildChapterContext({ book, chapterNo: 401, chapterTitle: '新一章', outline: '本章目标：陆昭想起线索7的来历', beats: [] })
+  const oldStory = ctx.blocks.find((b) => b.label === '相关往事（长程检索）')
+  assert.ok(oldStory, 'the search over earlier chapters is part of the context')
+  assert.ok(oldStory.content.includes('线索7') || oldStory.content.includes('第7章'), 'an earlier chapter can still be found by its wording')
 })

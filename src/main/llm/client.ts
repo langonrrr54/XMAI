@@ -2,7 +2,7 @@
  * OpenAI 兼容协议客户端（适配各大兼容服务与厂商）
  * 支持：流式输出、JSON 模式、失败重试、用量统计、Embedding、模型列表
  */
-import type { GenerationResult, ModelSettings } from '@shared/types'
+import type { GenerationResult, ModelAbilities, ModelSettings } from '@shared/types'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -14,7 +14,6 @@ export interface ChatOptions {
   /** 按用途自动选择模型（planner / writer / summarizer / judge） */
   purpose?: keyof ModelSettings['models']
   temperature?: number
-  maxTokens?: number
   json?: boolean
   signal?: AbortSignal
   onDelta?: (delta: string, full: string) => void
@@ -44,17 +43,6 @@ export function normalizeBaseUrl(raw: string): string {
   } catch {
     return url
   }
-}
-
-/**
- * 单次输出上限。配置为 0 表示"自动"：不设上限，模型支持多少就用多少。
- * 配置了正数时仍按它截断——很多 OpenAI 兼容服务把单次输出卡在 4096，超了会直接 400。
- */
-function resolveMaxTokens(requested: number | undefined, configured: number | undefined): number | undefined {
-  const cap = Number(configured) || 0
-  if (cap <= 0) return Math.max(256, Number(requested) || 4096)
-  const want = Number(requested) || cap
-  return Math.max(256, Math.min(want, cap))
 }
 
 /** Anthropic 原生接口的地址与请求头（与 OpenAI 兼容接口不同） */
@@ -114,6 +102,11 @@ function parseExtra(headers: string): Record<string, string> {
     /* 忽略非法 JSON */
   }
   return {}
+}
+
+/** 是否「拉取过这个模型的能力」：能判断档位的前提是模型在列表里且它确实报过思考能力 */
+function abilityKnown(ability: ModelAbilities | undefined): boolean {
+  return !!ability && ability.efforts.length > 0
 }
 
 function resolveModel(settings: ModelSettings, purpose?: keyof ModelSettings['models'], override?: string): string {
@@ -189,7 +182,10 @@ export async function chat(
 
   const model = resolveModel(settings, opts.purpose as never, opts.model)
   const anthropic = settings.apiFormat === 'anthropic'
-  const maxTokens = resolveMaxTokens(opts.maxTokens, settings.maxTokens)
+  // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
+  const ability = (settings.modelAbilities || []).find((m) => m.id === model)
+  /** 这次的思考强度：按模型各取各的（reasoningEfforts 里 key 是模型名）；没设就跟着模型的默认（不传这个参数） */
+  const effort = (settings.reasoningEfforts || {})[model] || ''
   let url: string
   let reqHeaders: Record<string, string>
   let reqBody: Record<string, unknown>
@@ -197,16 +193,30 @@ export async function chat(
     const { system, messages: msgs } = toAnthropicMessages(messages)
     url = anthropicUrl(settings, 'messages')
     reqHeaders = anthropicHeaders(settings)
-    reqBody = { model, system: system || undefined, messages: msgs, temperature: opts.temperature ?? settings.temperature ?? 0.85, max_tokens: maxTokens ?? 8192, stream: false }
+    // Anthropic 的接口要求必须给 max_tokens：用模型服务报的最大输出；没报过时给一个大数
+    reqBody = {
+      model,
+      system: system || undefined,
+      messages: msgs,
+      temperature: opts.temperature ?? settings.temperature ?? 0.85,
+      max_tokens: ability?.maxOutputTokens || 32000,
+      stream: false
+    }
   } else {
     const body: Record<string, unknown> = {
       model,
       messages,
       temperature: opts.temperature ?? settings.temperature ?? 0.85,
-      max_tokens: maxTokens ?? 4096,
       stream: false
     }
+    // 输出上限用模型服务报的这个模型自己的最大输出（128000、64000……各模型不同）；
+    // 没报过时不带，模型按它自己的默认输出
+    if (ability?.maxOutputTokens) body.max_tokens = ability.maxOutputTokens
     if (opts.json) body.response_format = { type: 'json_object' }
+    // 思考强度：设置里选了（并且这个模型支持这一档）就带上；没选就不传，模型按它自己的默认来。
+    // 档名各模型不同（low/high/max、light/extra_high……），都是模型服务自己报的，所以选了什么就传什么。
+    // 拉取过列表并且知道这个模型确实有档，但选的档不在里面（比如换过模型）时干脆不传，别拿旧档名去请求
+    if (effort && (abilityKnown(ability) ? ability.efforts.includes(effort) : true)) body.reasoning_effort = effort
     url = `${base}/chat/completions`
     reqHeaders = headers(settings)
     reqBody = body
@@ -219,7 +229,11 @@ export async function chat(
   for (let attempt = 0; attempt < retries; attempt++) {
     const started = Date.now()
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 300_000)
+    // 等待时间随重试次数加长：第一次用设定的时间，之后每次翻倍。
+    // 慢一点的模型做审校、摘要这类要通读整章的请求时，可能只比时限慢一点。
+    // 如果每次都按同样的时限重试，三次都超时，等于白等十几分钟还得不到结果
+    const baseTimeout = opts.timeoutMs ?? 300_000
+    const timer = setTimeout(() => ctrl.abort(), baseTimeout * Math.pow(2, attempt))
     const onAbort = () => ctrl.abort()
     opts.signal?.addEventListener('abort', onAbort)
     try {
@@ -245,7 +259,7 @@ export async function chat(
       }
       const data = (await res.json()) as
         | {
-            choices?: { message?: { content?: string } }[]
+            choices?: { message?: { content?: string; reasoning_content?: string }[]; finish_reason?: string }
             usage?: { prompt_tokens?: number; completion_tokens?: number }
             model?: string
           }
@@ -261,8 +275,13 @@ export async function chat(
           elapsedMs: Date.now() - started
         }
       }
-      const content = (data as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || ''
-      if (!content) throw new LlmError('模型返回空内容', 0, JSON.stringify(data).slice(0, 500))
+      const choice = (data as { choices?: { message?: { content?: string; reasoning_content?: string }; finish_reason?: string }[] }).choices?.[0]
+      const content = choice?.message?.content || ''
+      if (!content) {
+        // 模型只想了、没有回答（它的思考在另一个字段里，不进正文）
+        const thought = !!choice?.message?.reasoning_content
+        throw new LlmError(thought ? '模型只在思考，没有给出回答' : '模型返回空内容', 0, JSON.stringify(data).slice(0, 500))
+      }
       return {
         content,
         model: (data as { model?: string }).model || model,
@@ -284,7 +303,7 @@ export async function chat(
   }
   if (timedOut) {
     throw new LlmError(
-      `模型请求超时（单次 ${Math.round((opts.timeoutMs ?? 300_000) / 1000)} 秒），请检查网络、降低单次输出或换更快的模型`
+      `模型请求超时（单次 ${Math.round((opts.timeoutMs ?? 300_000) / 1000)} 秒），请检查网络，或者换一个更快的模型`
     )
   }
   if (lastErr instanceof LlmError) throw lastErr
@@ -303,7 +322,6 @@ export async function chatStream(
 
   const model = resolveModel(settings, opts.purpose as never, opts.model)
   const anthropic = settings.apiFormat === 'anthropic'
-  const maxTokens = resolveMaxTokens(opts.maxTokens, settings.maxTokens)
   const started = Date.now()
   let full = ''
   let promptTokens = 0
@@ -312,6 +330,11 @@ export async function chatStream(
   let lastErr: unknown = null
   let timedOut = false
   const retries = opts.retries ?? 3
+
+  // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
+  const ability = (settings.modelAbilities || []).find((m) => m.id === model)
+  /** 这次的思考强度：按模型各取各的（reasoningEfforts 里 key 是模型名）；没设就跟着模型的默认（不传这个参数） */
+  const effort = (settings.reasoningEfforts || {})[model] || ''
 
   let url: string
   let reqHeaders: Record<string, string>
@@ -324,7 +347,8 @@ export async function chatStream(
     if (system) body.system = system
     body.messages = msgs
     body.temperature = opts.temperature ?? settings.temperature ?? 0.85
-    body.max_tokens = maxTokens ?? 8192
+    // Anthropic 的接口要求必须给 max_tokens：用模型服务报的最大输出；没报过时给一个大数
+    body.max_tokens = ability?.maxOutputTokens || 32000
     body.stream = true
   } else {
     url = `${base}/chat/completions`
@@ -332,15 +356,19 @@ export async function chatStream(
     body.model = model
     body.messages = messages
     body.temperature = opts.temperature ?? settings.temperature ?? 0.85
-    body.max_tokens = maxTokens ?? 4096
     body.stream = true
     body.stream_options = { include_usage: true }
+    // 输出上限用模型服务报的这个模型自己的最大输出；没报过时不带（原因见 chat）
+    if (ability?.maxOutputTokens) body.max_tokens = ability.maxOutputTokens
     if (opts.json) body.response_format = { type: 'json_object' }
+    // 思考强度：设置里选了（并且这个模型支持这一档）就带上；没选就不传，模型按它自己的默认来
+    if (effort && (abilityKnown(ability) ? ability.efforts.includes(effort) : true)) body.reasoning_effort = effort
   }
 
   for (let attempt = 0; attempt < retries; attempt++) {
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 600_000)
+    // 和非流式请求一样：重试时等待时间翻倍。写正文超时后重试要从头再写一遍，更不该因为同样的时限再失败一次
+    const timer = setTimeout(() => ctrl.abort(), (opts.timeoutMs ?? 600_000) * Math.pow(2, attempt))
     const onAbort = () => ctrl.abort()
     opts.signal?.addEventListener('abort', onAbort)
 
@@ -370,6 +398,8 @@ export async function chatStream(
       const reader = res.body.getReader()
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
+      // 这一轮里模型有没有输出思考（有的模型先思考再回答，思考也算在输出上限里）
+      let thought = false
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
@@ -385,7 +415,7 @@ export async function chatStream(
             try {
               const json = JSON.parse(payload) as {
                 // OpenAI 兼容格式
-                choices?: { delta?: { content?: string } }[]
+                choices?: { delta?: { content?: string; reasoning_content?: string } }[]
                 // Anthropic 事件格式
                 type?: string
                 delta?: { text?: string }
@@ -413,6 +443,7 @@ export async function chatStream(
                 }
               } else {
                 if (json.model) usedModel = json.model
+                if (json.choices?.[0]?.delta?.reasoning_content) thought = true
                 const delta = json.choices?.[0]?.delta?.content
                 if (delta) {
                   full += delta
@@ -430,7 +461,10 @@ export async function chatStream(
           }
         }
       }
-      if (!full) throw new LlmError('模型返回空内容')
+      if (!full) {
+        // 模型只想了、没有回答（它的思考在另一个字段里，不进正文）
+        throw new LlmError(thought ? '模型只在思考，没有给出回答' : '模型返回空内容')
+      }
       return {
         content: full,
         model: usedModel,
@@ -446,7 +480,7 @@ export async function chatStream(
       // 已经收到部分内容时不自动重试，避免正文重复
       if (full.length > 0) {
         throw new LlmError(
-          `流式输出中断（已接收 ${full.length} 字），为避免正文重复已停止重试，可重写本章`,
+          `网络连接中断，这一章只写了一部分（已收到 ${full.length} 字）。已写的内容已存为草稿，没有丢失：可以打开这一章接着写，或者重写本章`,
           0,
           String((err as Error)?.message || err)
         )
@@ -469,7 +503,8 @@ export async function chatStream(
 }
 
 /** 获取可用模型列表 */
-export async function listModels(settings: ModelSettings): Promise<string[]> {
+/** 拉取可用模型列表：每个模型支持哪些思考档、最大输出多少，也从这里带回来 */
+export async function listModels(settings: ModelSettings): Promise<ModelAbilities[]> {
   if (!settings.baseUrl) throw new LlmError('未配置 API 地址')
   let url: string
   let reqHeaders: Record<string, string>
@@ -486,13 +521,25 @@ export async function listModels(settings: ModelSettings): Promise<string[]> {
     throw new LlmError(`获取模型列表失败 HTTP ${res.status}`, res.status, text.slice(0, 400))
   }
   const data = (await res.json()) as {
-    // OpenAI 兼容：{ data: [{ id }] }
-    data?: { id: string }[]
+    // OpenAI 兼容：{ data: [...] }；每个模型可能带着自己的能力说明（思考档、最大输出）
+    data?: Array<{ id?: string; max_output_tokens?: number; reasoning?: { efforts?: Array<string | { id?: string }>; default?: string }; supports_reasoning?: boolean }>
     // Anthropic：{ data: [{ id }] }，结构与 OpenAI 一致，这里只为清晰分开写
-    models?: { id: string }[]
+    models?: Array<{ id: string }>
   }
-  const list = data.data || data.models || []
-  return list.map((m) => m.id).filter(Boolean).sort()
+  const list: Array<{ id?: string; max_output_tokens?: number; reasoning?: { efforts?: Array<string | { id?: string }>; default?: string }; supports_reasoning?: boolean }> =
+    data.data || data.models || []
+  const out: ModelAbilities[] = []
+  for (const m of list) {
+    const id = String(m.id || '')
+    if (!id) continue
+    // 思考档的写法有两种：对象数组（每项有 id）或字符串数组
+    const rawEfforts = m.reasoning?.efforts
+    const efforts = (Array.isArray(rawEfforts) ? rawEfforts : [])
+      .map((e) => (typeof e === 'string' ? e : String(e?.id || '')))
+      .filter(Boolean)
+    out.push({ id, maxOutputTokens: Number(m.max_output_tokens) || 0, efforts: m.supports_reasoning === false ? [] : efforts, defaultEffort: m.reasoning?.default || '' })
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id))
 }
 
 /** Embedding；服务端不支持时返回 null 由本地兜底 */

@@ -151,20 +151,26 @@ export default function OutlineTab({ book, onChanged }: { book: Book; onChanged:
         <button className="btn-ghost btn-sm" onClick={() => void load()}>
           <RefreshCw size={13} /> 刷新
         </button>
-        <button className="btn-ghost btn-sm" disabled={!!busy} onClick={() => void genChapters()}>
-          {busy === 'chapters' ? <Loader2 size={13} className="animate-spin" /> : <ListPlus size={13} />} 续写细纲
-        </button>
-        <button className="btn-primary btn-sm" disabled={!!busy} onClick={() => void regenVolumes()}>
-          {busy === 'volumes' ? <Loader2 size={13} className="animate-spin" /> : <ScrollText size={13} />} 重新生成卷纲
-        </button>
+        {/* 还没有大纲时，"续写"和"重新生成"都没有意义，只留下面的"生成分卷大纲" */}
+        {volumes.length > 0 && (
+          <>
+            <button className="btn-ghost btn-sm" disabled={!!busy} onClick={() => void genChapters()}>
+              {busy === 'chapters' ? <Loader2 size={13} className="animate-spin" /> : <ListPlus size={13} />} 续写细纲
+            </button>
+            {/* 会覆盖已有的卷纲（点下去会先确认），所以不用最醒目的按钮样式 */}
+            <button className="btn-ghost btn-sm" disabled={!!busy} onClick={() => void regenVolumes()}>
+              {busy === 'volumes' ? <Loader2 size={13} className="animate-spin" /> : <ScrollText size={13} />} 重新生成卷纲
+            </button>
+          </>
+        )}
       </div>
 
       {volumes.length === 0 ? (
         <div className="panel">
           <EmptyState
             icon={<ScrollText size={40} />}
-            title="还没有分卷大纲"
-            desc="AI 会按目标章节数拆卷，每卷给出核心矛盾、对手、卷末高潮与状态变化。"
+            title="还没有大纲"
+            desc="AI 会按目标章节数把全书分成几卷，再为每一章写出细纲。写正文时按细纲来写。"
             action={
               <button className="btn-primary" disabled={!!busy} onClick={() => void regenVolumes()}>
                 <ScrollText size={14} /> 生成分卷大纲

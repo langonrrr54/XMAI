@@ -50,8 +50,7 @@ export default function TaskBar(): React.ReactNode {
   if (!running.length) return null
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-40 flex justify-center p-4">
-      <div className="pointer-events-auto w-[min(760px,92%)] space-y-2 rounded-2xl border border-accent/20 bg-panel2/95 px-4 py-3 shadow-2xl backdrop-blur">
+    <div className="pointer-events-auto w-[min(760px,92%)] shrink-0 space-y-2 rounded-2xl border border-accent/20 bg-panel2/95 px-4 py-3 shadow-2xl backdrop-blur">
         {running.slice(0, 4).map((t: AppTask) => (
           <div key={t.id}>
             <div className="flex items-center gap-2">
@@ -76,7 +75,6 @@ export default function TaskBar(): React.ReactNode {
         {running.length > 4 && (
           <div className="text-[10.5px] text-fg/25">还有 {running.length - 4} 个任务在跑…</div>
         )}
-      </div>
     </div>
   )
 }

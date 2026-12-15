@@ -1,13 +1,21 @@
 /**
- * 单章写作流水线：细纲 → 上下文编排 → 正文流式生成 → 记忆固化 → 审校 → 可选修稿
+ * 单章写作流水线：细纲 → 上下文编排 → 正文流式生成 → 记忆固化 → 审校 → 可选修稿 → 可选去 AI 味
  */
 import type { Book, Chapter, ConsistencyIssue } from '@shared/types'
 import { chatStream, LlmError } from '../llm/client'
 import * as P from '../llm/prompts'
+import { chapterWordRange } from '../llm/craftRules'
 import { loadSettings } from '../settings'
-import { bookRepo, chapterRepo, foreshadowRepo, memoryRepo, outlineRepo } from '../db/repo'
+import { bookRepo, chapterRepo, deaiRepo, foreshadowRepo, memoryRepo, outlineRepo } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
-import { checkConsistency, fixChapter, issuesToFix, persistDigest, summarizeChapter } from '../memory/memoryService'
+import {
+  checkConsistency,
+  deAiRewrite,
+  ensureChapterEnding,
+  fixChapter,
+  persistDigest,
+  summarizeChapter
+} from '../memory/memoryService'
 import { generateChapterOutlines, generateShortStructure, volumeOfChapter } from './bookForge'
 
 export interface WriteOptions {
@@ -18,6 +26,8 @@ export interface WriteOptions {
   onPhase?: (phase: string, message: string) => void
   autoReview?: boolean
   consistencyCheck?: boolean
+  /** 写完后自动去 AI 味 */
+  autoDeAi?: boolean
   /** 结局章：强制收束主线与伏笔，不留新钩子 */
   finale?: boolean
 }
@@ -102,7 +112,6 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
     {
       purpose: 'writer',
       temperature: settings.model.temperature,
-      maxTokens: Math.max(3000, Math.ceil(book.wordsPerChapter * 2.2)),
       onDelta: opts.onDelta,
       signal: opts.signal
     }
@@ -113,9 +122,11 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
 
   // 4) 篇幅不足时补写一次（只补一次，避免无限循环）
   const target = book.wordsPerChapter
-  // 低于目标 80% 就补写：60% 太松，容易交出明显偏短的章节
-  if (content.length < target * 0.8) {
-    opts.onPhase?.('extend', `正文偏短（${content.length} 字），补写中`)
+  const range = chapterWordRange(target)
+  // 短于字数范围的下限就补写（一章 2000~2500 字最合适，下限是 2000）。
+  // 以前按目标的 80% 算（1760 字），写出一千七八百字的章也会直接放过
+  if (content.length < range.min) {
+    opts.onPhase?.('extend', `正文偏短（${content.length} 字，少于 ${range.min} 字），补写中`)
     try {
       const ext = await chatStream(
         settings.model,
@@ -132,7 +143,6 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
         {
           purpose: 'writer',
           temperature: settings.model.temperature,
-          maxTokens: Math.max(2000, Math.ceil(target * 1.6)),
           signal: opts.signal,
           onDelta: opts.onDelta
         }
@@ -167,6 +177,29 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
   return reviewed
 }
 
+/**
+ * 写完正文之后还要做几道工序。每道工序都要等模型想完才有结果，期间窗口里没有新文字，
+ * 所以进度里带上"第几步/共几步"，让人知道还要等多久。
+ */
+const STEP_LABELS: Record<string, string> = {
+  memory: '记录本章内容',
+  review: '审校',
+  fix: '修稿',
+  deai: '去掉 AI 味'
+}
+
+/**
+ * 某个工序排第几步、一共几步。
+ * 修稿只在审出问题时才做，所以总数在审校结束前按 3 步算，审出问题后按 4 步算，
+ * 这样显示出来的步数始终是连着的。
+ */
+export function stepLabel(phase: string, hasFix = false): string {
+  const order = hasFix ? ['memory', 'review', 'fix', 'deai'] : ['memory', 'review', 'deai']
+  const index = order.findIndex((p) => phase === p || phase.startsWith(p + '-'))
+  if (index < 0) return ''
+  return `第 ${index + 1} 步/共 ${order.length} 步：${STEP_LABELS[phase.replace(/-.*$/, '')]}`
+}
+
 /** 记忆固化 + 审校 + 可选修稿（长篇小说与短故事共用） */
 async function reviewAndPersist(
   book: Book,
@@ -179,13 +212,38 @@ async function reviewAndPersist(
   if (!chapter) throw new Error('章节不存在')
   const chapterNo = chapter.chapterNo
 
-  opts.onPhase?.('memory', book.workType === 'short' ? '生成故事摘要与状态更新' : '生成本章摘要与状态更新')
+  // 先确认这一章的结尾是写完的。写正文时只看字数够不够，正文可能停在了半截而字数是够的；
+  // 整章审校对"没有写完"又不总是看得出来，所以在这里单独检查一遍，没写完就接着写完。
+  // 放在生成摘要之前：摘要是按正文写的，要在正文完整之后再写
+  opts.onPhase?.('ending', '正在确认结尾是否完整…')
+  try {
+    const ending = await ensureChapterEnding(book, chapter, chapter.content, opts.signal)
+    if (ending.content !== chapter.content) {
+      chapter = chapterRepo.upsert({
+        bookId: book.id,
+        chapterNo,
+        volumeNo: chapter.volumeNo,
+        title: chapter.title,
+        outline: chapter.outline,
+        content: ending.content,
+        status: chapter.status === 'published' ? 'published' : chapter.status
+      })
+      opts.onPhase?.('ending', ending.note)
+    }
+  } catch (err) {
+    if (opts.signal?.aborted) throw err
+    // 确认结尾这一步没完成：不影响已经写好的正文，后面的工序照常进行
+    opts.onPhase?.('ending-failed', `确认结尾未完成：${(err as Error).message}`)
+  }
+
+  opts.onPhase?.('memory', `${stepLabel('memory')}：${book.workType === 'short' ? '生成故事摘要与状态更新' : '生成本章摘要与状态更新'}`)
   // 把已有的未回收伏笔告诉摘要模型：它会沿用已有的名字，不会把同一件事换个说法再登记一遍
   const digest = await summarizeChapter(
     chapterNo,
     chapter.title,
     chapter.content,
-    foreshadowRepo.open(book.id).map((f) => f.name)
+    foreshadowRepo.open(book.id).map((f) => f.name),
+    book.id
   )
   await persistDigest(book, chapterId, chapterNo, digest)
   chapter = chapterRepo.get(chapterId)!
@@ -196,38 +254,45 @@ async function reviewAndPersist(
   const autoReview = opts.autoReview ?? settings.writing.autoReview
   const doConsistency = opts.consistencyCheck ?? settings.writing.consistencyCheck
   if (autoReview || doConsistency) {
-    opts.onPhase?.('review', '一致性审校')
+    opts.onPhase?.('review', `${stepLabel('review')}：一致性审校`)
     // 审校失败不中断写作：正文和摘要都已落库，只记录警告。连续写作收尾时会自动补审。
     issues = await checkConsistency(chapter.content, factsDigest, book.workType, chapterNo, (message) => {
       reviewFailed = true
       opts.onPhase?.('review-failed', message)
       memoryRepo.add(book.id, 'review', message, 2)
-    })
+    }, undefined, book.id)
     const serious = issues.filter((i) => i.severity !== 'low')
     if (serious.length) {
       const label = book.workType === 'short' ? '短故事' : `第${chapterNo}章`
       memoryRepo.add(book.id, 'review', `${label}审校：${serious.map((i) => i.description).join('；')}`, 2)
     }
-    // 自动修稿覆盖"严重 + 中等"：中等问题（如文风说教、总结式结尾）不改就会一直留在正文里
-    const fixable = issuesToFix(issues, 'medium')
+    // 自动修稿覆盖所有等级的问题，低等级的小毛病也改掉：
+    // 不留"问题未解决"的章节，才算写完能直接发布
+    const fixable = issues
     if (autoReview && fixable.length) {
       opts.onPhase?.(
         'fix',
-        `发现 ${fixable.length} 个问题（严重 ${issues.filter((i) => i.severity === 'high').length} 个），自动修稿`
+        `${stepLabel('fix', true)}（发现 ${fixable.length} 个问题，其中严重 ${issues.filter((i) => i.severity === 'high').length} 个）`
       )
       try {
         const fixed = await fixChapter(chapter.content, fixable)
-        if (fixed && fixed.length > chapter.content.length * 0.7) {
+        if (fixed && fixed !== chapter.content) {
           chapter = chapterRepo.upsert({
             bookId: book.id,
             chapterNo,
             volumeNo: chapter.volumeNo,
             title: chapter.title,
             content: fixed,
-            status: 'reviewed'
+            status: chapter.status === 'published' ? 'published' : 'drafted'
           })
-          // 修稿后的正文没有再过一遍审校，所以不直接打「已审校」，交给收尾补审复核
-          const newDigest = await summarizeChapter(chapterNo, chapter.title, fixed)
+          // 修过的正文要再审一遍才算审校过，所以不打"已审校"，留给收尾补审来复审
+          const newDigest = await summarizeChapter(
+            chapterNo,
+            chapter.title,
+            fixed,
+            foreshadowRepo.open(book.id).map((f) => f.name),
+            book.id
+          )
           await persistDigest(book, chapter.id, chapterNo, newDigest)
           chapter = chapterRepo.get(chapter.id)!
         }
@@ -241,6 +306,48 @@ async function reviewAndPersist(
       // 审校完成且没有需要修的问题
       chapterRepo.markReviewed(chapter.id)
       chapter = chapterRepo.get(chapter.id)!
+    }
+  }
+
+  // 8) 去 AI 味：把文字上的 AI 痕迹改掉，让正文读起来像真人写的。
+  // 只改表达，不改情节；原稿会备份，随时可以恢复。失败不影响已经写好的正文
+  // 修过稿的章节一共 4 步（多了"修稿"），没修稿的是 3 步
+  const fixedSomething = !!autoReview && issues.length > 0
+  if (opts.autoDeAi ?? settings.writing.autoDeAi) {
+    opts.onPhase?.('deai', stepLabel('deai', fixedSomething))
+    try {
+      const result = await deAiRewrite(chapter.content)
+      if (result.changed && result.text.trim()) {
+        // 先备份原稿，再覆盖（和手动去 AI 味一样，可以在章节列表里恢复）
+        deaiRepo.backup({
+          bookId: chapter.bookId,
+          chapterId: chapter.id,
+          chapterNo: chapter.chapterNo,
+          content: chapter.content
+        })
+        chapter = chapterRepo.upsert({
+          bookId: chapter.bookId,
+          chapterNo: chapter.chapterNo,
+          volumeNo: chapter.volumeNo,
+          title: chapter.title,
+          content: result.text,
+          status: chapter.status === 'published' ? 'published' : chapter.status
+        })
+        deaiRepo.mark(chapter.bookId, chapter.id)
+        // 正文改过了，摘要按改后的内容重新生成，记忆和正文保持一致
+        const digest = await summarizeChapter(
+          chapter.chapterNo,
+          chapter.title,
+          result.text,
+          foreshadowRepo.open(book.id).map((f) => f.name),
+          book.id
+        )
+        await persistDigest(book, chapter.id, chapter.chapterNo, digest)
+      }
+    } catch (err) {
+      // 去 AI 味失败不中断写作：原正文已保存，之后可以在章节列表里手动去 AI 味
+      opts.onPhase?.('deai-failed', `第 ${chapter.chapterNo} 章自动去 AI 味未完成，已保留原正文。`)
+      console.warn('[writer] 自动去 AI 味失败', err)
     }
   }
   return { chapter, issues, reviewFailed }
@@ -287,7 +394,6 @@ async function writeShortStory(book: Book, opts: WriteOptions): Promise<WriteRes
     {
       purpose: 'writer',
       temperature: settings.model.temperature,
-      maxTokens: Math.min(32000, Math.max(4000, Math.ceil(target * 2.4))),
       onDelta: opts.onDelta,
       signal: opts.signal
     }
@@ -315,7 +421,6 @@ async function writeShortStory(book: Book, opts: WriteOptions): Promise<WriteRes
         {
           purpose: 'writer',
           temperature: settings.model.temperature,
-          maxTokens: Math.max(2500, Math.ceil(target * 1.8)),
           onDelta: opts.onDelta,
           signal: opts.signal
         }

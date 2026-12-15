@@ -19,9 +19,11 @@ export function providerToModel(p: ProviderProfile): ModelSettings {
     apiFormat: p.apiFormat || 'openai',
     models: p.models,
     temperature: p.temperature,
-    maxTokens: p.maxTokens,
     concurrency: loadSettings().model.concurrency || 1,
-    extraHeaders: p.extraHeaders
+    extraHeaders: p.extraHeaders,
+    // 思考强度按模型各存各的（models 那个 JSON 里），这样不用改书库的表结构
+    reasoningEfforts: (p.models as ModelSettings['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts,
+    modelAbilities: (p.models as ModelSettings['models'] & { modelAbilities?: ModelSettings['modelAbilities'] }).modelAbilities
   }
 }
 
