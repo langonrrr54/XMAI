@@ -104,7 +104,7 @@ function GenreRow({ heat, rank, best, onWrite }: { heat: GenreHeat; rank: number
   const [open, setOpen] = useState(false)
   const top = heat.books.slice(0, 3)
   return (
-    <div className="rounded-xl border border-line/10 bg-fg/[0.02] px-3 py-2.5">
+    <div className="rounded-xl border border-line/10 bg-panel/80 px-3 py-2.5 backdrop-blur-md">
       <div className="flex items-center gap-3">
         <span className={`w-6 shrink-0 text-center text-[13px] tabular-nums ${rank <= 3 ? 'font-semibold text-accent' : 'text-fg/40'}`}>{rank}</span>
         <div className="min-w-0 flex-1">

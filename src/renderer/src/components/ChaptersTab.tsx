@@ -329,7 +329,7 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
 
   return (
     <div className="mx-auto max-w-[1100px] px-6 py-5">
-      <div className="mb-4 flex items-center gap-2">
+      <div className="glass mb-4 flex items-center gap-2 px-4 py-2.5">
         <div className="text-[12px] text-fg/35">
           共 {chapters.length} 章 · 待写细纲 {pending.length} 章
           {needsReview > 0 && <span className="text-warn"> · 待审校 {needsReview} 章</span>}
@@ -400,7 +400,7 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
               role="button"
               tabIndex={0}
               data-chapter-no={c.chapterNo}
-              className="group flex w-full cursor-pointer items-center gap-3 rounded-xl border border-line/6 bg-fg/[0.02] px-4 py-3 text-left transition hover:border-accent/25 hover:bg-fg/[0.04]"
+              className="glass group flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition hover:border-accent/25 hover:bg-panel/90"
               onClick={() => void openReader(c.id)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
@@ -486,7 +486,7 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
           {pending.slice(0, 12).map((o) => (
             <div
               key={o.seq}
-              className="flex items-center gap-3 rounded-xl border border-dashed border-line/8 px-4 py-3"
+              className="flex items-center gap-3 rounded-xl border border-dashed border-line/15 bg-panel/75 px-4 py-3 backdrop-blur-md"
             >
               <div className="w-14 shrink-0 font-serif-cn text-[13px] text-fg/20">第 {o.seq} 章</div>
               <div className="min-w-0 flex-1">

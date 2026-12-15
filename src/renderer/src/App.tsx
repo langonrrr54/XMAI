@@ -215,7 +215,9 @@ export default function App(): React.ReactNode {
 
   return (
     <div className="app-bg relative flex h-full w-full flex-col">
-      {/* 背景视频：铺满整个窗口，循环静音播放；上面盖一层跟着主题走的薄纱，保证文字看得清 */}
+      {/* 背景视频：铺满整个窗口，循环静音播放。
+          主内容区和侧栏各盖一层半透明毛玻璃（app-content / bg-sidebar/85），
+          视频的颜色还透得出来，文字和列表也看得清（不会像直接压在视频上那样看不见） */}
       <video
         className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover"
         src={bgVideo}
@@ -224,7 +226,6 @@ export default function App(): React.ReactNode {
         muted
         playsInline
       />
-      <div className="app-veil pointer-events-none absolute inset-0 z-0" />
       <TitleBar />
       <div className="relative z-10 flex min-h-0 flex-1">
       <aside className="flex w-[224px] shrink-0 flex-col border-r border-line/20 bg-sidebar/85 px-3 py-4 backdrop-blur-xl">
@@ -276,8 +277,8 @@ export default function App(): React.ReactNode {
         </div>
       </aside>
 
-      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="min-h-0 flex-1 overflow-y-auto">
+      <main className="app-content relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="page-scroll min-h-0 flex-1 overflow-y-auto">
           <ErrorBoundary key={`${view}:${bookId ?? ''}:${chapterId ?? ''}`}>
           {!ready ? (
             <div className="flex h-full items-center justify-center gap-2 text-sm text-mist-400">

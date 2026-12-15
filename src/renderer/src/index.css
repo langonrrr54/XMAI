@@ -289,21 +289,29 @@ body {
       var(--color-app);
   }
 
-  /* 背景视频上的薄纱：
-     - 顶上一段（页面标题那一带）盖得厚一点，标题和说明看得清
-     - 下面大部分只轻轻压一层，视频本身的颜色鲜亮地透出来
-     - 右上角叠一点主题色（换主题色背景也跟着变），让视频和界面颜色搭在一起 */
-  .app-veil {
+  /* 主内容区：背景视频直接透出来（压一层很薄的主题底色，保持画面清晰、颜色鲜亮）。
+     文字靠页面顶部的渐隐遮罩（.page-scroll）和卡片 / 玻璃底（.glass、.panel、.panel-soft）保证看得清。
+     右上角叠一点主题色（换主题色这里跟着变） */
+  .app-content {
     background:
-      radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 18%, transparent), transparent 70%),
-      linear-gradient(
-        to bottom,
-        color-mix(in srgb, var(--color-app) 86%, transparent) 0px,
-        color-mix(in srgb, var(--color-app) 76%, transparent) 120px,
-        color-mix(in srgb, var(--color-app) 34%, transparent) 280px,
-        color-mix(in srgb, var(--color-app) 22%, transparent) 420px,
-        color-mix(in srgb, var(--color-app) 22%, transparent) 100%
-      );
+      radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 13%, transparent), transparent 70%),
+      color-mix(in srgb, var(--color-app) 26%, transparent);
+  }
+
+  /* 滚动内容区顶上的渐隐遮罩：页面标题、说明、页签这一带（约前 200 像素）盖得深，往下完全透明。
+     挂在滚动容器自身上（不随内容滚走），滚长列表时顶部也有一层柔和的过渡 */
+  .page-scroll {
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--color-app) 88%, transparent) 0px,
+      color-mix(in srgb, var(--color-app) 76%, transparent) 110px,
+      transparent 210px
+    );
+  }
+
+  /* 直接放在背景上的卡片（章节行、题材行、工具栏等）：半透明毛玻璃底，文字看得清 */
+  .glass {
+    @apply rounded-xl border border-line/10 bg-panel/80 backdrop-blur-md;
   }
 
   /* 封面上的书名：限制行数并允许断词，避免长书名被裁 */
@@ -327,7 +335,7 @@ body {
   }
 
   .panel-soft {
-    @apply rounded-xl border border-line/6 bg-fg/[0.025];
+    @apply rounded-xl border border-line/10 bg-panel/75 backdrop-blur-md;
   }
 
   .accent-gradient {
@@ -386,7 +394,7 @@ body {
   }
 
   .stat-card {
-    @apply rounded-xl border border-line/6 bg-fg/[0.025] px-4 py-3;
+    @apply rounded-xl border border-line/10 bg-panel/80 px-4 py-3 backdrop-blur-md;
   }
   .stat-value {
     @apply font-serif-cn text-[22px] leading-tight text-fg;
@@ -434,18 +442,11 @@ body {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 14%, transparent);
 }
 
-/* 浅色主题下背景视频上的薄纱盖得多一点，深色字在花哨的视频上也看得清 */
-html[data-scheme='light'] .app-veil {
+/* 浅色主题下主内容区的玻璃底盖得多一点（浅底深字），深色主题盖得少一点 */
+html[data-scheme='light'] .app-content {
   background:
-    radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 16%, transparent), transparent 70%),
-    linear-gradient(
-      to bottom,
-      color-mix(in srgb, var(--color-app) 90%, transparent) 0px,
-      color-mix(in srgb, var(--color-app) 82%, transparent) 120px,
-      color-mix(in srgb, var(--color-app) 60%, transparent) 280px,
-      color-mix(in srgb, var(--color-app) 44%, transparent) 420px,
-      color-mix(in srgb, var(--color-app) 44%, transparent) 100%
-    );
+    radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 11%, transparent), transparent 70%),
+    color-mix(in srgb, var(--color-app) 46%, transparent);
 }
 
 @keyframes shimmer {
