@@ -146,7 +146,9 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId('com.xiongmao.aiwriter')
+    // 开发版用单独的 AppUserModelID：系统里已安装的旧版注册了 com.xiongmao.aiwriter 的快捷方式，
+    // 任务栏会把同一个 ID 的窗口并到那个快捷方式上、显示它的旧图标；开发版用另一个 ID 就显示自己的窗口图标（新图标）
+    app.setAppUserModelId(isDev ? 'com.xiongmao.aiwriter.dev' : 'com.xiongmao.aiwriter')
     try {
       const recovered = await initDatabase()
       if (recovered) {
