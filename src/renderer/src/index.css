@@ -289,9 +289,21 @@ body {
       var(--color-app);
   }
 
-  /* 背景视频上的薄纱：用主题底色盖一层，视频还透得出来，文字也看得清；浅色主题盖得多一点 */
+  /* 背景视频上的薄纱：
+     - 顶上一段（页面标题那一带）盖得厚一点，标题和说明看得清
+     - 下面大部分只轻轻压一层，视频本身的颜色鲜亮地透出来
+     - 右上角叠一点主题色（换主题色背景也跟着变），让视频和界面颜色搭在一起 */
   .app-veil {
-    background: color-mix(in srgb, var(--color-app) 58%, transparent);
+    background:
+      radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 18%, transparent), transparent 70%),
+      linear-gradient(
+        to bottom,
+        color-mix(in srgb, var(--color-app) 86%, transparent) 0px,
+        color-mix(in srgb, var(--color-app) 76%, transparent) 120px,
+        color-mix(in srgb, var(--color-app) 34%, transparent) 280px,
+        color-mix(in srgb, var(--color-app) 22%, transparent) 420px,
+        color-mix(in srgb, var(--color-app) 22%, transparent) 100%
+      );
   }
 
   /* 封面上的书名：限制行数并允许断词，避免长书名被裁 */
@@ -424,7 +436,16 @@ body {
 
 /* 浅色主题下背景视频上的薄纱盖得多一点，深色字在花哨的视频上也看得清 */
 html[data-scheme='light'] .app-veil {
-  background: color-mix(in srgb, var(--color-app) 71%, transparent);
+  background:
+    radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 16%, transparent), transparent 70%),
+    linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--color-app) 90%, transparent) 0px,
+      color-mix(in srgb, var(--color-app) 82%, transparent) 120px,
+      color-mix(in srgb, var(--color-app) 60%, transparent) 280px,
+      color-mix(in srgb, var(--color-app) 44%, transparent) 420px,
+      color-mix(in srgb, var(--color-app) 44%, transparent) 100%
+    );
 }
 
 @keyframes shimmer {
