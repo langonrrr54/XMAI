@@ -186,7 +186,7 @@ test('the review instructions ask for times, durations and amounts to be worked 
  *   rewrite), and nothing after that
  */
 function startPolicyStub(mode, severity = 'low') {
-  const state = { exactFixes: 0, paragraphFixes: 0 }
+  const state = { exactFixes: 0, paragraphFixes: 0, fullReviews: 0, rechecks: 0, lastRecheck: '', lastFixRequest: '' }
   const first = { type: 'logic', severity: 'high', description: '时刻对不上：22:59 到 23:41 是 42 分钟，正文却说九十五分钟', evidence: '正好九十五分钟', suggestion: '改成四十二分钟' }
   const second = { type: 'logic', severity, description: '称谓前后不一致：前面叫沈老板，后面叫沈师傅，读者会以为是两个人', evidence: '', suggestion: '统一叫沈老板' }
   const server = http.createServer((req, res) => {
@@ -205,21 +205,38 @@ function startPolicyStub(mode, severity = 'low') {
       }
       if (/指出.*修改的地方|original.*replacement/.test(system)) {
         state.exactFixes++
+        state.lastFixRequest = user
         const sentence = /【正文】\n([\s\S]*?)。/.exec(user)?.[1] + '。' || ''
         return reply(res, 200, chatOk(JSON.stringify({ edits: [{ original: sentence, replacement: sentence.replace('一百二十', '一百三十') }] })))
       }
       const issues =
         mode === 'stuck' ? [second] : state.paragraphFixes > 0 ? [] : state.exactFixes > 0 ? [second] : [first, second]
+      if (/【待审章节正文】/.test(user)) {
+        // A re-check after a fix says so in its request; a full review does not
+        if (/修改之后的复核/.test(user)) {
+          state.rechecks++
+          state.lastRecheck = user
+        } else {
+          state.fullReviews++
+        }
+      }
       return reply(res, 200, chatOk(JSON.stringify({ issues, score: issues.length ? 60 : 90 })))
     })
   })
   return new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, state, base: `http://127.0.0.1:${server.address().port}` })))
 }
 
+/** The test chapter as separate short paragraphs, the way a real chapter is laid out (the default is one long block) */
+function useParagraphs(R) {
+  const sentences = Array.from({ length: 30 }, (_, i) => `沈一舟数了数箱子，这是第${i + 1}次清点，一共一百二十箱。`)
+  R.chapterRepo.upsert({ bookId: 'book', chapterNo: 1, title: '第一章', outline: '', content: sentences.join('\n\n'), status: 'drafted', summary: '第一段摘要' })
+}
+
 test('after an automatic fix, a low-severity problem that is still mentioned no longer keeps the chapter waiting', async (t) => {
   const stub = await startPolicyStub('stuck', 'low')
   t.after(() => new Promise((r) => stub.server.close(r)))
   const R = await setup(t, stub)
+  useParagraphs(R)
   const { writingRunner } = await load('src/main/pipeline/runner.ts')
   const logs = []
   writingRunner.on('event', (e) => {
@@ -239,6 +256,7 @@ test('a medium or serious problem that is still there after the fix keeps the ch
   const stub = await startPolicyStub('stuck', 'medium')
   t.after(() => new Promise((r) => stub.server.close(r)))
   const R = await setup(t, stub)
+  useParagraphs(R)
 
   await runPass()
 
@@ -247,18 +265,42 @@ test('a medium or serious problem that is still there after the fix keeps the ch
   assert.equal(reviewed(R, 1), false, 'the chapter is NOT marked as reviewed')
 })
 
-test('when the first fix solved part of the problems, the rest get a second fix in a different way, then a final review', async (t) => {
+test('when the first fix solved part of the problems, the rest get a second fix that changes every place depending on them, then a final review', async (t) => {
   const stub = await startPolicyStub('progress')
   t.after(() => new Promise((r) => stub.server.close(r)))
   const R = await setup(t, stub)
+  useParagraphs(R)
 
   await runPass()
 
-  assert.equal(stub.state.exactFixes, 1, 'the first fix is made with exact replacements')
-  assert.equal(stub.state.paragraphFixes, 1, 'the second fix rewrites the paragraph instead of repeating the first method')
+  // (When a replacement cannot be applied the fix model is asked once more, so the second fix may take two requests)
+  assert.ok(stub.state.exactFixes >= 2, 'a second fix is attempted, again with exact replacements: they can change places far apart at once')
+  // The second fix has to name every place that depends on the problem: a fix that changes one place and misses the others
+  // was seen to flip a date back and forth three times
+  assert.match(stub.state.lastFixRequest, /先把正文里所有和这个问题有关的句子都找出来/, 'the second fix is told to change every related place')
+  // The stand-in model's second replacement changes nothing, so the paragraph rewrite is used as the fallback
+  assert.equal(stub.state.paragraphFixes, 1, 'when the replacements change nothing, the paragraph is rewritten instead')
   const chapter = R.chapterRepo.getByNo('book', 1)
   assert.match(chapter.content, /一百四十箱/, 'the chapter holds the text after the second fix')
   assert.ok(reviewed(R, 1), 'the review after the second fix was clean, so the chapter is marked as reviewed')
+  // The first review of the catch-up pass reads the whole chapter twice. The reviews after a fix only re-check what
+  // was changed, once each: a fresh full reading every time keeps turning up new small things and never ends
+  assert.equal(stub.state.fullReviews, 2, 'one full review, made of two readings')
+  assert.equal(stub.state.rechecks, 2, 'one re-check after each fix')
+  assert.match(stub.state.lastRecheck, /修改之后的复核/, 'the re-check says it is a re-check')
+  assert.match(stub.state.lastRecheck, /（第 1 段）/, 'and lists the paragraphs that were changed')
+})
+
+test('only the paragraphs that differ from the text before the fix are listed for the re-check', async () => {
+  const M = await load('src/main/memory/memoryService.ts')
+  const before = '第一段原文。\n\n第二段原文。\n\n第三段原文。'
+  assert.equal(M.changedParagraphs(before, before), '', 'nothing changed: nothing to re-check')
+  assert.equal(M.changedParagraphs(before, '第一段原文。\n\n  第二段原文。  \n\n第三段原文。'), '', 'line breaks and spaces alone are not a change')
+  const after = '第一段原文。\n\n第二段改过了，多了一句话。\n\n第三段原文。'
+  assert.equal(M.changedParagraphs(before, after), '（第 2 段）第二段改过了，多了一句话。', 'the changed paragraph is listed with its number')
+  assert.equal(M.changedParagraphs(before, before + '\n\n补在结尾的新段落。'), '（第 4 段）补在结尾的新段落。', 'an added paragraph counts as changed')
+  // More than six tenths changed: the chapter was rewritten, so it is reviewed in full instead
+  assert.equal(M.changedParagraphs(before, '第一段全变了。\n\n第二段也全变了。\n\n第三段还是全变了。'), '')
 })
 
 test.after(() => {

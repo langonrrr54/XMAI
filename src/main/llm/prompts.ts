@@ -577,6 +577,26 @@ export function reviewSystem(workType: 'novel' | 'short', chapterNo: number, gen
 }
 
 /**
+ * 修改之后的复核说明。
+ * 全章每重新审一遍，模型都会挑出几个上次没提的小地方，每遍挑的还不一样；改完一轮又冒出几个，永远审不完
+ * （实测：改好 7 个，又冒出 3 个；再改好 2 个，又冒出 1 个和修改无关的）。
+ * 所以改过之后的复审只做两件事：上一次的问题改好没有；改过的地方有没有改出新的毛病
+ *
+ * @param changedParagraphs 这次修改过的段落，已经按"（第 N 段）"标好
+ */
+export function reviewRecheckNote(changedParagraphs: string): string {
+  return [
+    '【这一次是修改之后的复核】这一章已经完整审过，并且按审校意见修改过。这一次只做两件事：',
+    '1. 对照"以前在这一章发现过的问题"，逐条确认现在还在不在。还在的，要在 evidence 里引用现在正文里的原句；已经改好的，不要再列。',
+    '2. 只检查下面"这次修改过的段落"：修改有没有带来新的前后不一致，比如人名、称呼、钱数、时间、日期、物件的来路去向和别处对不上。',
+    '除这两件事以外，不要提出新的问题：这一章其余的地方已经完整审过，不需要再挑。',
+    '',
+    '【这次修改过的段落】',
+    changedParagraphs
+  ].join('\n')
+}
+
+/**
  * 把问题的描述整理成"只说问题本身"的样子。
  * 审校每次写描述时常带着"上次指出的""原样保留""仍"这类说法，那是它对照当时的正文得出的。
  * 这样的描述存进记录、下次又原样交给审校，会让它以为问题还在，不去认真看现在的正文。
@@ -707,10 +727,12 @@ export function reviewUserPrompt(
   facts: string,
   earlierIssues: { no: number; description: string }[] = [],
   outline = '',
-  opts: { firstPass?: boolean; changed?: number[] } = {}
+  opts: { firstPass?: boolean; changed?: number[]; recheck?: string } = {}
 ): string {
+  // 修改之后的复核：只看旧问题改好没有、改过的地方有没有改出新毛病（见 reviewRecheckNote）
+  const recheck = opts.recheck && !opts.firstPass ? reviewRecheckNote(opts.recheck) : ''
   if (!earlierIssues.length) {
-    return ['【设定与事实清单】', facts || '（无）', outline.trim() ? `【本章任务与节拍】\n${outline.trim()}` : '', '【待审章节正文】', content, '请输出审校结果。']
+    return ['【设定与事实清单】', facts || '（无）', outline.trim() ? `【本章任务与节拍】\n${outline.trim()}` : '', '【待审章节正文】', content, recheck, '请输出审校结果。']
       .filter(Boolean)
       .join('\n\n')
   }
@@ -743,6 +765,7 @@ export function reviewUserPrompt(
     ].join('\n'),
     '【待审章节正文】',
     content,
+    recheck,
     '请输出审校结果。'
   ]
     .filter(Boolean)

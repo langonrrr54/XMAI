@@ -147,6 +147,8 @@ export class WritingRunner extends EventEmitter {
     const fixRounds = new Map<string, number>()
     /** 每章第一次修稿之前挂着的问题：下一次复审后用来判断那次修稿有没有真的改好一部分 */
     const openBeforeFix = new Map<string, Set<string>>()
+    /** 每一章上一次修稿之前的正文 */
+    const textBeforeFix = new Map<string, string>()
     // 最多三遍：第一遍审校并修稿；第二遍复审修过的章节，上一轮修稿有进展时再修一次；第三遍只复审，不再修
     for (let round = 0; round < 3; round++) {
       const pending = chapterRepo.pendingReview(bookId)
@@ -163,10 +165,13 @@ export class WritingRunner extends EventEmitter {
         const ctrl = new AbortController()
         this.ctrl = ctrl
         const fixedCount = fixRounds.get(chapter.id) || 0
+        // 这一章上一次修稿之前的正文：修过之后再复审时，告诉审校只复核改过的地方
+        const textBefore = chapter.content
         try {
           const before = openBeforeFix.get(chapter.id)
           const result = await reviewOneChapter(book, chapter, (message) => this.emitEvent('log', message), {
             signal: ctrl.signal,
+            changedFrom: textBeforeFix.get(chapter.id),
             // 已经修过两次：这一遍只复审，不再修
             allowFix: fixedCount < 2,
             // 修过一次，而且那次修稿确实改好了一部分问题：换一种改法再修一次。
@@ -183,6 +188,7 @@ export class WritingRunner extends EventEmitter {
             passed++
           } else if (result === 'fixed') {
             fixRounds.set(chapter.id, fixedCount + 1)
+            textBeforeFix.set(chapter.id, textBefore)
             // 刚做完第一次修稿：记住这次审校指出的问题，下一遍复审时看它们少了没有
             if (fixedCount === 0) openBeforeFix.set(chapter.id, new Set(reviewIssueRepo.open(bookId, chapter.chapterNo).map((issue) => issue.id)))
           } else {

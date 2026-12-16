@@ -351,7 +351,9 @@ export async function checkConsistency(
   onError?: (message: string) => void,
   signal?: AbortSignal,
   bookId?: string,
-  onFiled?: (filed: { unfixable: string[] }) => void
+  onFiled?: (filed: { unfixable: string[] }) => void,
+  /** 修改之后的复核（changedParagraphs 的结果）：只看旧问题改好没有、改过的地方有没有改出新毛病 */
+  recheck = ''
 ): Promise<ConsistencyIssue[]> {
   const settings = loadSettings().model
   const previous = bookId ? reviewIssueRepo.open(bookId, chapterNo) : []
@@ -399,7 +401,7 @@ export async function checkConsistency(
         facts,
         previous.map((row, index) => ({ no: index + 1, description: row.description })),
         outline,
-        { changed: staleNos }
+        { changed: staleNos, recheck }
       )
     )
     if (first.failed) throw new Error('模型未返回有效的问题清单')
@@ -411,7 +413,8 @@ export async function checkConsistency(
       // 第二遍拿到的是第一遍的清单，它给的编号指的是这个清单，所以要记住每一条对应哪条旧问题
       const firstRow: (ReviewIssueRow | undefined)[] = first.items.map((item) => previous[Number(item.sameAs) - 1])
       for (const [index, item] of first.items.entries()) rowOf.set(item.description.trim(), firstRow[index])
-      const again = await run(
+      // 修改之后的复核只审一遍：它只确认旧问题和改过的地方，不需要再带着第一遍的结论读第二遍
+      const again = recheck ? { items: [] as Reply[], failed: true } : await run(
         P.reviewSystem(workType, chapterNo, genre),
         P.reviewUserPrompt(
           content,
@@ -1039,6 +1042,24 @@ export function tidyContinuedEnding(content: string, added: string): { added: st
   return { added: text }
 }
 
+/**
+ * 修改之后，正文里哪些段落和修改前不一样：按"（第 N 段）"标好，用来告诉审校只复核这些地方。
+ * 段落按空行分开。新正文里，修改前的正文没有原样出现过的段落，就是改过的段落。
+ * 改动太多时（比如整章重写了一遍）返回空字符串：这时等于要重新审全章，不做只看改动处的复核
+ */
+export function changedParagraphs(before: string, after: string): string {
+  const flat = (p: string): string => p.replace(/\s+/g, '')
+  const old = new Set(before.split(/\n\s*\n/).map(flat))
+  const paragraphs = after.split(/\n\s*\n/)
+  const changed = paragraphs.filter((p) => p.trim() && !old.has(flat(p)))
+  if (!changed.length || flat(changed.join('')).length > flat(after).length * 0.6) return ''
+  return paragraphs
+    .map((p, index) => ({ no: index + 1, text: p.trim() }))
+    .filter((p) => p.text && !old.has(flat(p.text)))
+    .map((p) => `（第 ${p.no} 段）${p.text}`)
+    .join('\n\n')
+}
+
 /** 审一章的结果 */
 export type ChapterReviewResult = 'reviewed' | 'fixed' | 'failed'
 
@@ -1050,13 +1071,14 @@ export type ChapterReviewResult = 'reviewed' | 'fixed' | 'failed'
  * 审出的问题却还留在正文里的情况。现在：
  * - 没有问题：打上"已审校"标记
  * - 有问题、修好了：保存修好的正文。修过的正文不在这里打标记，由调用方安排复审
- * - 有问题、没修好（修稿失败，或修过之后复审仍有问题）：保持"待审校"，留给用户处理
+ * - 有问题、没修好（修稿失败，或修过之后复审仍有问题）：保持"待审校"，由调用方决定下一步
+ *   （写作结束时的补审会再想办法，见 runner 的 retryPendingReviews）
  */
 export async function reviewOneChapter(
   book: Book,
   chapter: Chapter,
   onProgress?: (message: string) => void,
-  opts: { signal?: AbortSignal; allowFix?: boolean; retryTried?: () => boolean } = {}
+  opts: { signal?: AbortSignal; allowFix?: boolean; retryTried?: () => boolean; changedFrom?: string } = {}
 ): Promise<ChapterReviewResult> {
   const pack = await buildChapterContext({
     book,
@@ -1092,7 +1114,9 @@ export async function reviewOneChapter(
     book.id,
     (filed) => {
       unfixable.push(...filed.unfixable)
-    }
+    },
+    // 这一章上一次审校之后改过稿：这次只复核旧问题和改过的地方，不再把全章重新挑一遍
+    opts.changedFrom ? changedParagraphs(opts.changedFrom, text) : ''
   )
   // 所有等级的问题都算数（包括低等级）：低等级的小毛病自动修掉，章节才不会带着"问题未解决"留着
   const serious = issues
@@ -1138,26 +1162,23 @@ export async function reviewOneChapter(
     // 结尾已经补上时，审校之前报的"这一章没有写完"就不成问题了，不再交给修改。
     // 它的说法每次不同，所以把提到"没有写完"的都去掉
     const remaining = text === chapter.content ? fixable : fixable.filter((i) => !/没有写完|未写完|没写完|停在半截|戛然而止|正文.{0,12}截断/.test(`${i.description} ${i.evidence}`))
+    // 上次改过、这次仍被提出的问题，多半是只改了一处，正文里依赖它的说法没有跟着改
+    // （实测：火化日期改了排期单上的一句，人物话里的"三天"没改，下一次审校又对不上，来回改了三次）。
+    // 所以这次要求先把相关的地方全部找出来，定下一个前后一致的说法，再全部改好
     const fixHint = triedBefore.length
-      ? '注意：下面这些问题上一次已经自动改过一次，但审校还是指出它们存在。请换一种改法（换一处原文，或把补充写进相邻的叙述/动作里），不要把上一次没起作用的改法原样再来一遍。'
+      ? [
+          '注意：下面这些问题上一次已经自动改过一次，但复审发现改完之后仍然对不上。',
+          '常见的原因是只改了一处，正文里别处还有依赖它的说法（同一个时间、日期、钱数、人名、称呼，同一件东西的来路去向）。',
+          '这一次请这样做：先把正文里所有和这个问题有关的句子都找出来，定下一个前后一致的说法，然后把这些地方全部改好，一处不留；不要只改审校引用的那一句。',
+          '如果靠改词句解决不了，就换一种改法：把补充写进相邻的叙述或动作里。'
+        ].join('')
       : ''
-    let fixed = ''
-    // 这次修稿有没有用过"重写相关段落"的办法：用过就不再重复用
-    let rewroteParagraphs = false
-    if (again) {
-      // 第二次修稿：上次用的是精确替换，这次反过来，先重写和问题有关的那几段（一种不同的改法），
-      // 改不出来再退回精确替换
-      rewroteParagraphs = true
-      const rewritten = await fixByParagraphs(text, remaining)
-      if (rewritten) {
-        onProgress?.(`${label}上次精确替换没能改好的问题，这次重写了和它们有关的段落`)
-        fixed = rewritten
-      }
-    }
-    if (!fixed) fixed = remaining.length ? await fixChapter(text, remaining, fixHint) : ''
+    // 上次改过的问题也先用精确替换：它能同时改正文里相隔很远的几处。
+    // "重写一段"的办法一次只能改一段，改不了分散在几处的前后不一致，所以只作退路（见下）
+    let fixed = remaining.length ? await fixChapter(text, remaining, fixHint) : ''
     // 精确替换改不动（模型给不出能对上原文的修改）时，退一步换一种改法：只重写和问题有关的那几段，
     // 其余段落一字不动。像"人物动机没交代"这种要把一整段重新组织的问题，精确替换常常改不出来
-    if (remaining.length && (!fixed || fixed === text) && !rewroteParagraphs) {
+    if (remaining.length && (!fixed || fixed === text)) {
       const rewritten = await fixByParagraphs(text, remaining)
       if (rewritten) {
         onProgress?.(`${label}精确替换没能改好，改为重写了和问题有关的段落`)
