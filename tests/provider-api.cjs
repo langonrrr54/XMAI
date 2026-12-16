@@ -156,22 +156,35 @@ test('no output limit is sent; a model that reports one gets its own limit and e
   await C.chat(base, [{ role: 'user', content: 'hi' }])
   assert.equal(stub.seen[0].body.max_tokens, undefined, 'no output limit is sent')
   assert.equal(stub.seen[0].body.reasoning_effort, undefined, 'no effort is sent when none is chosen')
-  // 模型能力报了最大输出、也选了思考强度：请求带这个模型自己的上限和选的档
-  // 思考强度按模型各设各的（reasoningEfforts，key 是模型名）
+  // 模型能力报了最大输出、也选了思考档位：请求带这个模型自己的上限和选的档
+  // 思考档位是按「用途格子」存的（reasoningEfforts，key 是 default/planner/writer/summarizer/judge），各格互不影响
   const withAbility = {
     ...base,
-    modelAbilities: [{ id: 'gpt-a', maxOutputTokens: 64000, efforts: ['low', 'high'], defaultEffort: 'high' }],
-    reasoningEfforts: { 'gpt-a': 'low' }
+    modelAbilities: [{ id: 'gpt-a', maxOutputTokens: 64000, efforts: ['low', 'high', 'max'], defaultEffort: 'high' }],
+    reasoningEfforts: { default: 'low' }
   }
   await C.chat(withAbility, [{ role: 'user', content: 'hi' }])
   assert.equal(stub.seen[1].body.max_tokens, 64000, "the model's own maximum output is sent")
   assert.equal(stub.seen[1].body.reasoning_effort, 'low', 'the chosen effort is sent')
   // 选的档这个模型不支持：不传，让模型按它自己的默认来
-  await C.chat({ ...withAbility, reasoningEfforts: { 'gpt-a': 'max' } }, [{ role: 'user', content: 'hi' }])
+  await C.chat({ ...withAbility, reasoningEfforts: { default: 'extra_high' } }, [{ role: 'user', content: 'hi' }])
   assert.equal(stub.seen[2].body.reasoning_effort, undefined, 'an effort the model does not offer is not sent')
-  // 给别的模型设的档，不影响这个模型：每个模型只取自己的
-  await C.chat({ ...withAbility, reasoningEfforts: { 'gpt-b': 'low' } }, [{ role: 'user', content: 'hi' }])
-  assert.equal(stub.seen[3].body.reasoning_effort, undefined, "another model's effort does not leak into this model's request")
+  // 每个格子各设各的：写作格子设的档只影响写作；别的格子（用同一个模型、没单独设）沿用默认那格的档
+  const perRole = {
+    ...withAbility,
+    models: { ...base.models, writer: 'gpt-a', judge: 'gpt-a' },
+    reasoningEfforts: { default: 'low', writer: 'high' }
+  }
+  await C.chat(perRole, [{ role: 'user', content: 'hi' }], { purpose: 'writer' })
+  assert.equal(stub.seen[3].body.reasoning_effort, 'high', "the writer slot's own effort is used")
+  await C.chat(perRole, [{ role: 'user', content: 'hi' }], { purpose: 'judge' })
+  assert.equal(stub.seen[4].body.reasoning_effort, 'low', "a slot without its own effort inherits the default slot's effort when it uses the default model")
+  // 在写作格子点过「默认」（存空字符串）：不再沿用默认那格的档，不传
+  await C.chat({ ...perRole, reasoningEfforts: { default: 'low', writer: '' } }, [{ role: 'user', content: 'hi' }], { purpose: 'writer' })
+  assert.equal(stub.seen[5].body.reasoning_effort, undefined, 'an explicit default in one slot does not inherit')
+  // 给别的用途格子设的档，不影响默认这次请求
+  await C.chat({ ...withAbility, reasoningEfforts: { writer: 'low' } }, [{ role: 'user', content: 'hi' }])
+  assert.equal(stub.seen[6].body.reasoning_effort, undefined, "another slot's effort does not leak into the default request")
 })
 
 test('the fetched model list is stored on the provider and comes back on read', async (t) => {
@@ -206,9 +219,9 @@ test('the fetched model list is stored on the provider and comes back on read', 
   assert.deepEqual(lp.fetchedModels, [])
 })
 
-test('providerToModel carries the api format, the per-model efforts and the model abilities into the runtime settings', async (t) => {
+test('providerToModel carries the api format, the per-slot efforts and the model abilities into the runtime settings', async (t) => {
   const { R, saveSettings } = await setup(t)
-  // 思考强度按模型各存各的（models 那个 JSON 里），跟模型分工、各模型的能力放在一起
+  // 思考档位按用途格子存在 models 那个 JSON 里，跟模型分工、各模型的能力放在一起
   const abilities = [
     { id: 'claude-x', maxOutputTokens: 128000, efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
     { id: 'claude-y', maxOutputTokens: 64000, efforts: [], defaultEffort: '' }
@@ -217,7 +230,7 @@ test('providerToModel carries the api format, the per-model efforts and the mode
     name: '格式供应商',
     baseUrl: 'https://api.anthropic.com',
     apiKey: 'k',
-    models: { default: 'claude-x', planner: '', writer: 'claude-x', summarizer: '', judge: 'claude-x', embedding: '', image: '', reasoningEfforts: { 'claude-x': 'low' }, modelAbilities: abilities },
+    models: { default: 'claude-x', planner: '', writer: 'claude-x', summarizer: '', judge: 'claude-x', embedding: '', image: '', reasoningEfforts: { writer: 'low' }, modelAbilities: abilities },
     temperature: 0.8,
     maxTokens: 0,
     extraHeaders: '',
@@ -228,7 +241,7 @@ test('providerToModel carries the api format, the per-model efforts and the mode
   const { providerToModel } = await load('src/main/providers.ts')
   const model = providerToModel(R.providerRepo.get(id))
   assert.equal(model.apiFormat, 'anthropic')
-  assert.deepEqual(model.reasoningEfforts, { 'claude-x': 'low' }, 'the per-model efforts are carried into the runtime settings')
+  assert.deepEqual(model.reasoningEfforts, { writer: 'low' }, 'the per-slot efforts are carried into the runtime settings')
   assert.deepEqual(model.modelAbilities, abilities, 'the model abilities are carried into the runtime settings')
   saveSettings({ model })
   void id

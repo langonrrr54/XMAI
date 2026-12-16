@@ -388,25 +388,28 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
   })
   const showCustom = (category === '全部' || category === '自定义') && (!q || '自定义'.includes(q) || 'custom'.includes(q))
 
-  // 思考强度按模型各取各的（form.models.reasoningEfforts，key 是模型名）
-  const effortsOf = (m: string): { efforts: string[]; defaultEffort: string; value: string } => {
-    const a = abilities.find((x) => x.id === m)
-    return {
-      efforts: a?.efforts || [],
-      defaultEffort: a?.defaultEffort || '',
-      value: ((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {})[m] || ''
-    }
+  // 思考档位按「模型的用途格子」各存各的（form.models.reasoningEfforts，key 是 default/planner/writer/summarizer/judge）。
+  // 一格选了档，别的格子不会跟着变。某一格没单独选过、用的又是默认模型（比如写作模型留空）时，沿用「默认模型」那格选的档；
+  // 在那一格点过「默认」就按它自己的来（存一个空字符串做标记）
+  type EffortRole = 'default' | 'planner' | 'writer' | 'summarizer' | 'judge'
+  const effortsOf = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; value: string } => {
+    const effModel = modelValue || form.models.default
+    const a = abilities.find((x) => x.id === effModel)
+    const map = (form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}
+    const hasOwn = Object.prototype.hasOwnProperty.call(map, role)
+    const inherit = !hasOwn && role !== 'default' && effModel === form.models.default ? map.default || '' : ''
+    return { efforts: a?.efforts || [], defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit }
   }
-  const patchEffort = (m: string, v: string): void => {
+  const patchEffort = (role: EffortRole, v: string): void => {
     const cur = { ...((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}) }
-    if (v) cur[m] = v
-    else delete cur[m]
+    // 存空字符串表示"这一格明确选了默认"，和"没设过（跟随默认模型那格）"区分开
+    cur[role] = v
     patchForm({ models: { ...form.models, reasoningEfforts: cur } })
   }
-  // 直接铺给 ModelField 的思考强度属性：这个模型的档、默认档、当前选的档
-  const effortProps = (m: string): { efforts: string[]; defaultEffort: string; effortValue: string; onEffortChange: (v: string) => void } => {
-    const { efforts, defaultEffort, value } = effortsOf(m)
-    return { efforts, defaultEffort, effortValue: value, onEffortChange: (v) => patchEffort(m, v) }
+  // 直接铺给 ModelField 的思考档位属性：这个用途格子的档、默认档、当前选的档
+  const effortProps = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; effortValue: string; onEffortChange: (v: string) => void } => {
+    const { efforts, defaultEffort, value } = effortsOf(role, modelValue)
+    return { efforts, defaultEffort, effortValue: value, onEffortChange: (v) => patchEffort(role, v) }
   }
 
   return (
@@ -699,7 +702,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.default}
               placeholder="必填，例如 deepseek-chat"
               models={models}
-              {...effortProps(form.models.default)}
+              {...effortProps('default', form.models.default)}
               onChange={(v) => patchModelRole('default', v)}
             />
             <ModelField
@@ -707,7 +710,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.planner}
               placeholder="留空则用默认模型"
               models={models}
-              {...effortProps(form.models.planner)}
+              {...effortProps('planner', form.models.planner)}
               onChange={(v) => patchModelRole('planner', v)}
             />
             <ModelField
@@ -715,7 +718,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.writer}
               placeholder="留空则用默认模型"
               models={models}
-              {...effortProps(form.models.writer)}
+              {...effortProps('writer', form.models.writer)}
               onChange={(v) => patchModelRole('writer', v)}
             />
             <ModelField
@@ -723,7 +726,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.summarizer}
               placeholder="留空则用默认模型"
               models={models}
-              {...effortProps(form.models.summarizer)}
+              {...effortProps('summarizer', form.models.summarizer)}
               onChange={(v) => patchModelRole('summarizer', v)}
             />
             <ModelField
@@ -731,7 +734,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               value={form.models.judge}
               placeholder="留空则用默认模型"
               models={models}
-              {...effortProps(form.models.judge)}
+              {...effortProps('judge', form.models.judge)}
               onChange={(v) => patchModelRole('judge', v)}
             />
             <ModelField
@@ -759,7 +762,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
           </div>
 
           <p className="text-[10.5px] leading-relaxed text-fg/30">
-            每个模型格子下面的「思考档位」小按钮（每个模型各设各的）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
+            每个模型格子下面的「思考档位」小按钮各格各设、互不影响（某一格模型留空、走默认模型时，先沿用「默认模型」那格的档；在这一格点过「默认」就按它自己的来）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
           </p>
 
           <div className="grid gap-3 md:grid-cols-2">

@@ -109,6 +109,23 @@ function abilityKnown(ability: ModelAbilities | undefined): boolean {
   return !!ability && ability.efforts.length > 0
 }
 
+/**
+ * 这次请求该用哪一档思考强度。
+ * 档位是按「模型用途格子」存的（reasoningEfforts 的 key 是 default / planner / writer / summarizer / judge），
+ * 一格设了不影响别的格子。某个用途没有单独设（key 不存在）时：如果它用的就是默认模型
+ * （比如写作模型留空，走默认模型），沿用「默认模型」那格设的档；否则不指定，让模型用它自己的默认档。
+ * 值存空字符串表示这一格明确选了「默认」（不指定），不再沿用默认那格的档。
+ */
+function resolveEffort(settings: ModelSettings, model: string, purpose?: keyof ModelSettings['models']): string {
+  const map = settings.reasoningEfforts || {}
+  const role =
+    purpose === 'planner' || purpose === 'writer' || purpose === 'summarizer' || purpose === 'judge' ? purpose : 'default'
+  if (Object.prototype.hasOwnProperty.call(map, role)) return map[role] || ''
+  const defModel = settings.models?.default || ''
+  if (role !== 'default' && model === defModel) return map.default || ''
+  return ''
+}
+
 function resolveModel(settings: ModelSettings, purpose?: keyof ModelSettings['models'], override?: string): string {
   if (override) return override
   if (purpose) {
@@ -184,8 +201,8 @@ export async function chat(
   const anthropic = settings.apiFormat === 'anthropic'
   // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
   const ability = (settings.modelAbilities || []).find((m) => m.id === model)
-  /** 这次的思考强度：按模型各取各的（reasoningEfforts 里 key 是模型名）；没设就跟着模型的默认（不传这个参数） */
-  const effort = (settings.reasoningEfforts || {})[model] || ''
+  /** 这次的思考强度：按用途格子取（见 resolveEffort）；没设就不传这个参数，让模型用它自己的默认档 */
+  const effort = resolveEffort(settings, model, opts.purpose)
   let url: string
   let reqHeaders: Record<string, string>
   let reqBody: Record<string, unknown>
@@ -333,8 +350,8 @@ export async function chatStream(
 
   // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
   const ability = (settings.modelAbilities || []).find((m) => m.id === model)
-  /** 这次的思考强度：按模型各取各的（reasoningEfforts 里 key 是模型名）；没设就跟着模型的默认（不传这个参数） */
-  const effort = (settings.reasoningEfforts || {})[model] || ''
+  /** 这次的思考强度：按用途格子取（见 resolveEffort）；没设就不传这个参数，让模型用它自己的默认档 */
+  const effort = resolveEffort(settings, model, opts.purpose)
 
   let url: string
   let reqHeaders: Record<string, string>
