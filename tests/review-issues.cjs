@@ -386,6 +386,22 @@ test('short descriptions of the same problem that differ by a word or two are on
   assert.deepEqual(R.reviewIssueRepo.open('bk', 1).map((i) => i.description), ['存折流水缺少近三年账目。'], 'the two short wordings are filed as one problem')
 })
 
+test('one problem reported twice in long sentences worded differently is one problem', async (t) => {
+  const R = await setup(t)
+  // A real pair from a chapter 4 trial: the two readings both noticed that the copy of the will is used before anyone
+  // hands it over, but fewer than 80% of the characters line up, so it used to be filed twice
+  const a1 = '遗书复印件的来路没有交代。周琴只递过一张纸，陈默还回去后忽然写「收下周琴带来的复印件」，后文又多次使用这张复印件，读者会疑惑复印件到底什么时候到了陈默手里。'
+  const a2 = '周琴只从兜里掏出一张纸递给陈默，陈默展开看完后“折好还回去”，紧接着却写“收下周琴带来的复印件”，此前没有交代周琴另给过复印件，读者会疑惑这份复印件从何而来。'
+  assert.equal(R.sameIssue(a1, a2), true, 'the same gap in two wordings is one problem')
+  // A different problem in the same chapter (same characters, different matter) stays separate
+  const b = '陈默去出租屋接运遗体时写“跟车到了地方”，但本章没有交代司机是谁、灵车由谁驾驶，陈默自己不会开车，这个“跟车”细节让读者疑惑殡仪馆目前人手紧张的情况下司机从何而来。'
+  assert.equal(R.sameIssue(a2, b), false, 'a different problem stays separate')
+  // Short sentences are not compared this way
+  assert.equal(R.sameIssue('存折流水缺少近三年账目。', '复印件来路没交代清楚。'), false, 'short sentences stay separate')
+  R.reviewIssueRepo.keep('bk', 1, R.contentSignature('正文'), [issue(a1), issue(a2)], [], none)
+  assert.equal(R.reviewIssueRepo.open('bk', 1).length, 1, 'filed once')
+})
+
 test('one problem reported three times inside the same reading, in three wordings, is one problem', async (t) => {
   const http = require('node:http')
   const { saveSettings } = await load('src/main/settings.ts')

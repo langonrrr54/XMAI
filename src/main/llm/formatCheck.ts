@@ -130,7 +130,7 @@ export function formatIssues(content: string): FormatFinding[] {
   if (patterns.length >= 3) {
     add(
       `文风：固定句式「不是……而是……」全章出现了 ${patterns.length} 次，句式太整齐（官方自查：句式过度工整）`,
-      clip(patterns[0], 30),
+      clip(patterns[0] ?? '', 30),
       '把其中大部分换成直接陈述或别的说法，不要反复用同一个关联词句式',
       '不是.{0,6}而是|句式.{0,4}(重复|工整|整齐)|排比'
     )

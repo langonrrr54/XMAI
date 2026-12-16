@@ -10,6 +10,7 @@ import { bookRepo, chapterRepo, deaiRepo, foreshadowRepo, memoryRepo, outlineRep
 import { buildChapterContext } from '../memory/context'
 import {
   checkConsistency,
+  checkOutlineAgainstRules,
   deAiRewrite,
   ensureChapterEnding,
   fixChapter,
@@ -28,6 +29,8 @@ export interface WriteOptions {
   consistencyCheck?: boolean
   /** 写完后自动去 AI 味 */
   autoDeAi?: boolean
+  /** 动笔之前先让细纲对照核心设定（默认开启；测试时可以关掉） */
+  outlineCheck?: boolean
   /** 结局章：强制收束主线与伏笔，不留新钩子 */
   finale?: boolean
 }
@@ -76,6 +79,18 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
   if (!outline) {
     await generateChapterOutlines(opts.bookId, chapterNo, 5)
     outline = outlineRepo.chapters(opts.bookId).find((o) => o.seq === chapterNo)
+  }
+  // 1.5) 动笔之前先让细纲对照一遍核心设定。细纲里安排了和硬设定冲突的情节时，照着写出来一定会被审校指出，
+  // 而修稿只能在正文里改几个字，改不动细纲里的安排（实测：细纲安排主角刚接下执念当晚就整夜听见遗言循环，
+  // 设定里遗言循环是逾期七天的惩罚）。有冲突就先把细纲的那一条改掉，再照改过的细纲写
+  if (outline && opts.outlineCheck !== false) {
+    opts.onPhase?.('outline', `核对第 ${chapterNo} 章细纲和设定有没有冲突`)
+    const checked = await checkOutlineAgainstRules(book, chapterNo, outline.goal, outline.beats, opts.signal)
+    if (checked.notes.length) {
+      outline = { ...outline, goal: checked.goal, beats: checked.beats }
+      outlineRepo.upsertChapter(outline)
+      for (const note of checked.notes) opts.onPhase?.('outline', `写之前改了细纲：${note}`)
+    }
   }
   const chapterTitle = outline?.title || `第${chapterNo}章`
   const beats = outline?.beats || []
@@ -227,7 +242,8 @@ const STEP_LABELS: Record<string, string> = {
  * 这样显示出来的步数始终是连着的。
  */
 export function stepLabel(phase: string, hasFix = false): string {
-  const order = hasFix ? ['memory', 'review', 'fix', 'deai'] : ['memory', 'review', 'deai']
+  // 工序的先后：去 AI 味排最前面（它要重写整章的表达，放在审校之后会改出新的问题）
+  const order = hasFix ? ['deai', 'memory', 'review', 'fix'] : ['deai', 'memory', 'review']
   const index = order.findIndex((p) => phase === p || phase.startsWith(p + '-'))
   if (index < 0) return ''
   return `第 ${index + 1} 步/共 ${order.length} 步：${STEP_LABELS[phase.replace(/-.*$/, '')]}`
@@ -267,6 +283,38 @@ async function reviewAndPersist(
     if (opts.signal?.aborted) throw err
     // 确认结尾这一步没完成：不影响已经写好的正文，后面的工序照常进行
     opts.onPhase?.('ending-failed', `确认结尾未完成：${(err as Error).message}`)
+  }
+
+  // 先去 AI 味，再记摘要、审校、修稿。去 AI 味会把整章的表达重写一遍：放在审校之后，它会改出新的前后不一致
+  // （实测把"先取了钱"这类衔接改没了，审校改好的地方也可能被改回去），而这时已经没人再审了。
+  // 放在前面，审校和修稿看到的就是最终的文字。只改表达不改情节，原稿会备份，随时可以恢复。失败不影响已经写好的正文
+  if (opts.autoDeAi ?? settings.writing.autoDeAi) {
+    opts.onPhase?.('deai', stepLabel('deai'))
+    try {
+      const result = await deAiRewrite(chapter.content)
+      if (result.changed && result.text.trim()) {
+        // 先备份原稿，再覆盖（和手动去 AI 味一样，可以在章节列表里恢复）
+        deaiRepo.backup({
+          bookId: chapter.bookId,
+          chapterId: chapter.id,
+          chapterNo: chapter.chapterNo,
+          content: chapter.content
+        })
+        chapter = chapterRepo.upsert({
+          bookId: chapter.bookId,
+          chapterNo: chapter.chapterNo,
+          volumeNo: chapter.volumeNo,
+          title: chapter.title,
+          content: result.text,
+          status: chapter.status === 'published' ? 'published' : chapter.status
+        })
+        deaiRepo.mark(chapter.bookId, chapter.id)
+      }
+    } catch (err) {
+      // 去 AI 味失败不中断写作：原正文已保存，之后可以在章节列表里手动去 AI 味
+      opts.onPhase?.('deai-failed', `第 ${chapter.chapterNo} 章自动去 AI 味未完成，已保留原正文。`)
+      console.warn('[writer] 自动去 AI 味失败', err)
+    }
   }
 
   opts.onPhase?.('memory', `${stepLabel('memory')}：${book.workType === 'short' ? '生成故事摘要与状态更新' : '生成本章摘要与状态更新'}`)
@@ -342,47 +390,7 @@ async function reviewAndPersist(
     }
   }
 
-  // 8) 去 AI 味：把文字上的 AI 痕迹改掉，让正文读起来像真人写的。
-  // 只改表达，不改情节；原稿会备份，随时可以恢复。失败不影响已经写好的正文
-  // 修过稿的章节一共 4 步（多了"修稿"），没修稿的是 3 步
-  const fixedSomething = !!autoReview && issues.length > 0
-  if (opts.autoDeAi ?? settings.writing.autoDeAi) {
-    opts.onPhase?.('deai', stepLabel('deai', fixedSomething))
-    try {
-      const result = await deAiRewrite(chapter.content)
-      if (result.changed && result.text.trim()) {
-        // 先备份原稿，再覆盖（和手动去 AI 味一样，可以在章节列表里恢复）
-        deaiRepo.backup({
-          bookId: chapter.bookId,
-          chapterId: chapter.id,
-          chapterNo: chapter.chapterNo,
-          content: chapter.content
-        })
-        chapter = chapterRepo.upsert({
-          bookId: chapter.bookId,
-          chapterNo: chapter.chapterNo,
-          volumeNo: chapter.volumeNo,
-          title: chapter.title,
-          content: result.text,
-          status: chapter.status === 'published' ? 'published' : chapter.status
-        })
-        deaiRepo.mark(chapter.bookId, chapter.id)
-        // 正文改过了，摘要按改后的内容重新生成，记忆和正文保持一致
-        const digest = await summarizeChapter(
-          chapter.chapterNo,
-          chapter.title,
-          result.text,
-          foreshadowRepo.open(book.id).map((f) => f.name),
-          book.id
-        )
-        await persistDigest(book, chapter.id, chapter.chapterNo, digest)
-      }
-    } catch (err) {
-      // 去 AI 味失败不中断写作：原正文已保存，之后可以在章节列表里手动去 AI 味
-      opts.onPhase?.('deai-failed', `第 ${chapter.chapterNo} 章自动去 AI 味未完成，已保留原正文。`)
-      console.warn('[writer] 自动去 AI 味失败', err)
-    }
-  }
+  // 去 AI 味已经挪到审校之前（见上），这里不再做
   return { chapter, issues, reviewFailed }
 }
 

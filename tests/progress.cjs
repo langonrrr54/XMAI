@@ -25,8 +25,11 @@ test('while the first of three chapters is being written the bar moves with the 
   assert.ok(three('writing', 0, 1, 800) < three('writing', 0, 1, 1600), 'and keeps moving')
   assert.ok(three('writing', 0, 1, 1600) < three('writing', 0, 1, 2300), 'up to the full length')
   assert.ok(three('writing', 0, 1, 2300) > 15, 'with the text written the bar is about a fifth of the way')
-  assert.ok(three('memory', 0, 1, 2300) < three('review', 0, 1, 2300), 'the steps after the text each take it further')
-  assert.ok(three('review', 0, 1, 2300) < three('deai', 0, 1, 2300), 'up to the last step')
+  // After the text: de-AI first, then the summary, review and the fix (the order the pipeline runs them)
+  assert.ok(three('writing', 0, 1, 2300) < three('deai', 0, 1, 2300), 'the steps after the text each take it further')
+  assert.ok(three('deai', 0, 1, 2300) < three('memory', 0, 1, 2300), 'and keep going in the order they run')
+  assert.ok(three('memory', 0, 1, 2300) < three('review', 0, 1, 2300), 'up to the review')
+  assert.ok(three('review', 0, 1, 2300) < three('fix', 0, 1, 2300), 'and the fix after it')
   // Chapter 1 finished. Its steps are behind, so the next chapter starts from 1 of 3
   assert.equal(three('outline', 1, 2, 0), 34)
   // The text of chapter 2 written out in full: (1 + 0.6) of 3 chapters

@@ -179,6 +179,88 @@ test('the review instructions ask for times, durations and amounts to be worked 
   assert.match(text, /42 分钟/)
 })
 
+/**
+ * Stub model for the fixing policy.
+ * - stuck: one problem of the given severity is reported on every review, whatever is done to the text
+ * - progress: two problems until the first fix, only the second until the second fix (which has to be a paragraph
+ *   rewrite), and nothing after that
+ */
+function startPolicyStub(mode, severity = 'low') {
+  const state = { exactFixes: 0, paragraphFixes: 0 }
+  const first = { type: 'logic', severity: 'high', description: '时刻对不上：22:59 到 23:41 是 42 分钟，正文却说九十五分钟', evidence: '正好九十五分钟', suggestion: '改成四十二分钟' }
+  const second = { type: 'logic', severity, description: '称谓前后不一致：前面叫沈老板，后面叫沈师傅，读者会以为是两个人', evidence: '', suggestion: '统一叫沈老板' }
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {}
+      if (body.model !== 'stub-judge') return reply(res, 500, { error: { message: 'stub failure' } })
+      const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+      const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
+      // A paragraph rewrite: the chapter is one paragraph, so it is always paragraph 1
+      if (/【正文（已按段编号）】/.test(user)) {
+        state.paragraphFixes++
+        const paragraph = /【第 1 段】([^\n]*)/.exec(user)?.[1] || ''
+        return reply(res, 200, chatOk(JSON.stringify({ paragraphs: [{ no: 1, replacement: paragraph.replace(/一百[一二三]十箱/, '一百四十箱') }] })))
+      }
+      if (/指出.*修改的地方|original.*replacement/.test(system)) {
+        state.exactFixes++
+        const sentence = /【正文】\n([\s\S]*?)。/.exec(user)?.[1] + '。' || ''
+        return reply(res, 200, chatOk(JSON.stringify({ edits: [{ original: sentence, replacement: sentence.replace('一百二十', '一百三十') }] })))
+      }
+      const issues =
+        mode === 'stuck' ? [second] : state.paragraphFixes > 0 ? [] : state.exactFixes > 0 ? [second] : [first, second]
+      return reply(res, 200, chatOk(JSON.stringify({ issues, score: issues.length ? 60 : 90 })))
+    })
+  })
+  return new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, state, base: `http://127.0.0.1:${server.address().port}` })))
+}
+
+test('after an automatic fix, a low-severity problem that is still mentioned no longer keeps the chapter waiting', async (t) => {
+  const stub = await startPolicyStub('stuck', 'low')
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  const logs = []
+  writingRunner.on('event', (e) => {
+    if (e.type === 'log') logs.push(e.message)
+  })
+
+  await runPass()
+
+  assert.equal(stub.state.exactFixes, 1, 'one fix is attempted')
+  assert.equal(stub.state.paragraphFixes, 0, 'the fix solved nothing, so the chapter is not fixed a second time')
+  assert.equal(R.reviewIssueRepo.open('book', 1).length, 0, 'the leftover minor problem is recorded as handled')
+  assert.ok(reviewed(R, 1), 'the chapter counts as reviewed')
+  assert.ok(logs.some((m) => /只剩 1 个低等级的小问题/.test(m)), 'the log says what was done')
+})
+
+test('a medium or serious problem that is still there after the fix keeps the chapter waiting', async (t) => {
+  const stub = await startPolicyStub('stuck', 'medium')
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+
+  await runPass()
+
+  assert.equal(stub.state.exactFixes, 1, 'a fix was attempted')
+  assert.equal(R.reviewIssueRepo.open('book', 1).length, 1, 'the problem is still open')
+  assert.equal(reviewed(R, 1), false, 'the chapter is NOT marked as reviewed')
+})
+
+test('when the first fix solved part of the problems, the rest get a second fix in a different way, then a final review', async (t) => {
+  const stub = await startPolicyStub('progress')
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+
+  await runPass()
+
+  assert.equal(stub.state.exactFixes, 1, 'the first fix is made with exact replacements')
+  assert.equal(stub.state.paragraphFixes, 1, 'the second fix rewrites the paragraph instead of repeating the first method')
+  const chapter = R.chapterRepo.getByNo('book', 1)
+  assert.match(chapter.content, /一百四十箱/, 'the chapter holds the text after the second fix')
+  assert.ok(reviewed(R, 1), 'the review after the second fix was clean, so the chapter is marked as reviewed')
+})
+
 test.after(() => {
   hooks.deregister()
 })

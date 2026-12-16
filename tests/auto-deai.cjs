@@ -40,7 +40,7 @@ const REVIEW_CLEAN = JSON.stringify({ issues: [], score: 90 })
  * everything else is told apart by the model name the app picks for that purpose.
  */
 function startStub() {
-  const state = { deai: 'ok', streamCalls: 0, deaiRequests: [] }
+  const state = { deai: 'ok', streamCalls: 0, deaiRequests: [], reviewTexts: [], streamPrompts: [], outlineConflict: null }
   const server = http.createServer((req, res) => {
     let raw = ''
     req.on('data', (c) => (raw += c))
@@ -49,6 +49,7 @@ function startStub() {
       if (body.stream) {
         state.streamCalls++
         const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+        state.streamPrompts.push((body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n'))
         // The app asks for a continuation when the draft comes out short. Answer with nothing,
         // so the test sees the draft as written (the continuation itself has its own behaviour).
         if (system.includes('紧接着往下写')) return sse(res, '')
@@ -62,7 +63,15 @@ function startStub() {
         return sse(res, DRAFT)
       }
       if (body.model === 'stub-planner') return reply(res, 200, chatOk(JSON.stringify({ chapters: [{ title: '虎符', goal: '交出虎符', beats: ['推门', '对峙', '交符'] }] })))
-      if (body.model === 'stub-judge') return reply(res, 200, chatOk(REVIEW_CLEAN))
+      if (body.model === 'stub-judge') {
+        const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
+        // The outline check before writing: asked about "核心设定" and "细纲"
+        if (state.outlineConflict && /核心设定/.test(user) && /细纲/.test(user)) {
+          return reply(res, 200, chatOk(JSON.stringify({ conflicts: [state.outlineConflict] })))
+        }
+        state.reviewTexts.push(user)
+        return reply(res, 200, chatOk(REVIEW_CLEAN))
+      }
       reply(res, 500, { error: { message: 'stub failure' } })
     })
   })
@@ -106,6 +115,13 @@ test('after writing, the AI traces are removed automatically, the original is ba
   // The rewrite is told what to fix and is given the draft.
   assert.match(stub.state.deaiRequests[0].system, /像真人写的/)
   assert.ok(stub.state.deaiRequests[0].user.includes(DRAFT), 'the draft is sent to be rewritten')
+  // The rewrite runs before the review, so what the review reads is the final text (a rewrite after the review
+  // could undo a fix or open a new inconsistency that nobody would check). The ending check comes before the
+  // rewrite on purpose, so only the review requests are looked at here
+  const reviews = stub.state.reviewTexts.filter((text) => text.includes('【待审章节正文】'))
+  assert.ok(reviews.length > 0, 'the chapter is reviewed')
+  assert.ok(reviews.every((text) => text.includes(REWRITTEN)), 'the review reads the rewritten text')
+  assert.ok(reviews.every((text) => !text.includes(DRAFT)), 'not the original draft')
 })
 
 test('a failed rewrite keeps the written chapter unchanged', async (t) => {
@@ -144,6 +160,20 @@ test('the automatic rewrite can be switched off in the writing settings', async 
 
   assert.equal(stub.state.deaiRequests.length, 0, 'no rewrite request is made')
   assert.equal(chapterRepo.getByNo('book', 1).content, DRAFT)
+})
+
+test('before writing, an outline step that contradicts the book rules is rewritten, and the chapter is written from the rewritten step', async (t) => {
+  const stub = await startStub()
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const { outlineRepo, bibleRepo, writingRunner } = await setup(t, stub, {})
+  bibleRepo.upsert({ bookId: 'book', kind: 'rule', name: '硬设定', content: '对峙时任何人不得拔剑。' })
+  // The planned steps are 推门 / 对峙 / 交符; the check says "对峙" contradicts the rule
+  stub.state.outlineConflict = { beat: '对峙', rule: '对峙时任何人不得拔剑。', why: '拔剑对峙违反设定', replacement: '隔案对峙' }
+
+  await writingRunner.run('book', 1, 1, { autoReview: true, consistencyCheck: true })
+
+  assert.deepEqual(outlineRepo.chapters('book')[0].beats, ['推门', '隔案对峙', '交符'], 'the rewritten step is saved with the outline, the others stay')
+  assert.ok(stub.state.streamPrompts.some((p) => p.includes('隔案对峙')), 'the writer is given the rewritten step')
 })
 
 test('the automatic rewrite is switched on by default', async () => {

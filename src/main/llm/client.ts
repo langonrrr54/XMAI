@@ -105,7 +105,7 @@ function parseExtra(headers: string): Record<string, string> {
 }
 
 /** 是否「拉取过这个模型的能力」：能判断档位的前提是模型在列表里且它确实报过思考能力 */
-function abilityKnown(ability: ModelAbilities | undefined): boolean {
+function abilityKnown(ability: ModelAbilities | undefined): ability is ModelAbilities {
   return !!ability && ability.efforts.length > 0
 }
 

@@ -17,16 +17,16 @@ const STEP_DONE: Record<string, number> = {
   'condense': 0.6,
   'condense-failed': 0.6,
   'short': 0.6,
-  // 写完正文后先确认结尾是完整的（没写完就接着写完），再往下做别的工序
+  // 写完正文后先确认结尾是完整的（没写完就接着写完），再去 AI 味、记摘要、审校、修稿
   'ending': 0.66,
   'ending-failed': 0.66,
-  'memory': 0.7,
+  'deai': 0.72,
+  'deai-failed': 0.72,
+  'memory': 0.78,
   'review': 0.9,
   'review-failed': 0.9,
   'fix': 0.95,
-  'fix-failed': 0.95,
-  'deai': 0.99,
-  'deai-failed': 0.99
+  'fix-failed': 0.95
 }
 
 /** 正在写一章正文时，这一章完成多少（0~1）：从准备结束的地方，按已写出的字数走到正文写完 */

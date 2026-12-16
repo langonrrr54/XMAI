@@ -492,7 +492,11 @@ export async function checkConsistency(
     // 这次确认还在的旧问题里，正文在两次审校之间改过的：说明上次针对它改过稿却没改好，
     // 再自动改一次多半还是改不好，还会把正文越改越乱。把它们的描述告诉调用方，由调用方决定不再自动修
     const matched = new Set(previousOf.values())
-    const unfixable = [...matched].filter((row) => row.contentSig !== sig).map((row) => row.description)
+    // 上次就挂着的问题里，这次审校仍然列出、而且正文在两次审校之间改过的：说明上次针对它改过稿却没改好，
+    // 再自动改一次多半还是改不好，还会把正文越改越乱。把它们的描述告诉调用方，由调用方决定要不要再自动修。
+    // 按档案本身来判断，不依赖审校指认"这条对应上次哪一条"：它没有指认或者指认错了，结论也不变
+    const previousIds = new Set(previous.map((row) => row.id))
+    const unfixable = open.filter((row) => previousIds.has(row.id) && row.contentSig !== sig).map((row) => row.description)
     onFiled?.({ unfixable })
     // 返回给调用方的问题：这次清单里的（新旧都在里面），再加上正文没改过时保留下来的旧问题。
     // "这次报过没有"按同一个问题的比法判断：清单里的说法和存档里的说法常常只差一个标点
@@ -706,6 +710,78 @@ export function applyEdits(content: string, edits: TextEdit[]): { text: string; 
   const after = flat(text)
   if (before > 0 && after > before + Math.max(60, Math.round(before * 0.05))) return null
   return { text, applied }
+}
+
+/** 细纲对照核心设定的结果：改过的细纲（没有冲突时和原来一样），以及每一处改动的说明 */
+export interface OutlineCheck {
+  goal: string
+  beats: string[]
+  notes: string[]
+}
+
+/**
+ * 写之前先对照核心设定检查这一章的细纲。
+ *
+ * 实测：细纲里安排了和硬设定冲突的情节（设定写明"遗言昼夜循环是逾期七天未完成的惩罚"，
+ * 细纲却安排主角刚接下执念，当晚就整夜听见遗言循环）。照细纲写出来的正文一定会被审校指出冲突，
+ * 而修稿只能在正文里改几个字，改不动安排在细纲里的情节，这个严重的问题就一直挂着。
+ * 所以动笔之前先看细纲：和设定冲突的那一条当场改成不冲突的写法，其余不动。
+ * 这一步出错时不影响写作，照原来的细纲写
+ */
+export async function checkOutlineAgainstRules(
+  book: Book,
+  chapterNo: number,
+  goal: string,
+  beats: string[],
+  signal?: AbortSignal
+): Promise<OutlineCheck> {
+  const same = { goal, beats: [...beats], notes: [] as string[] }
+  const outline = [goal, ...beats.map((b, i) => `${i + 1}. ${b}`)].filter((s) => s && s.trim()).join('\n')
+  if (!outline) return same
+  // 和写作、审校看到的是同一批设定：硬设定、能力体系、世界观
+  const hard = bibleRepo
+    .list(book.id)
+    .filter((b) => b.locked || b.kind === 'rule' || b.kind === 'power' || b.kind === 'world')
+  if (!hard.length) return same
+  const rules = hard.map((b) => `【${b.name}】${b.content}`).join('\n')
+  try {
+    const res = await chat(
+      loadSettings().model,
+      [
+        { role: 'system', content: P.outlineCheckSystem() },
+        { role: 'user', content: P.outlineCheckUserPrompt(rules.length > 6000 ? rules.slice(0, 6000) : rules, chapterNo, outline) }
+      ],
+      { purpose: 'judge', temperature: 0.1, json: true, signal }
+    )
+    const data = extractJson<{ conflicts?: unknown }>(res.content)
+    if (!Array.isArray(data?.conflicts)) return same
+    const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+    // 细纲的每一条前面带着序号，模型照抄时可能带上，也可能不带：比较前先去掉
+    const dropNo = (s: string): string => s.replace(/^\d+[.、．]\s*/, '')
+    for (const entry of data.conflicts.slice(0, 5)) {
+      const c = (entry || {}) as { beat?: unknown; why?: unknown; replacement?: unknown }
+      const beat = dropNo(text(c.beat))
+      const replacement = dropNo(text(c.replacement))
+      // 改写后不能太短（等于把这一步情节删了），也不能太长（借机加戏）
+      if (!beat || !replacement || replacement.length < beat.length * 0.3 || replacement.length > beat.length * 3 + 60) continue
+      // 换成函数写法：改写后的文字里就算有 $ 这样的字符，也会原样放进去
+      const swap = (source: string): string => source.replace(beat, () => replacement)
+      // 冲突的那一条可能在"本章目标"里，也可能在某一条节拍里；两处都找不到原文就不改
+      if (same.goal.includes(beat)) {
+        same.goal = swap(same.goal)
+        same.notes.push(`本章目标里有一处和设定冲突（${text(c.why)}），已改写`)
+        continue
+      }
+      const at = same.beats.findIndex((b) => b.includes(beat))
+      if (at < 0) continue
+      same.beats[at] = swap(same.beats[at])
+      same.notes.push(`第 ${at + 1} 条节拍和设定冲突（${text(c.why)}），已改写`)
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err
+    console.warn('[outline] 细纲对照设定没有完成，按原来的细纲写', err)
+  }
+  return same
 }
 
 /**
@@ -980,7 +1056,7 @@ export async function reviewOneChapter(
   book: Book,
   chapter: Chapter,
   onProgress?: (message: string) => void,
-  opts: { signal?: AbortSignal; allowFix?: boolean } = {}
+  opts: { signal?: AbortSignal; allowFix?: boolean; retryTried?: () => boolean } = {}
 ): Promise<ChapterReviewResult> {
   const pack = await buildChapterContext({
     book,
@@ -1042,8 +1118,12 @@ export async function reviewOneChapter(
   if (opts.allowFix === false) return 'failed'
   // 上次改过一次还没改好的问题（unfixable）。实测：剩下的全是这类问题时还反复改，正文会越改越长、
   // 问题越改越多（一次实测改了 36 分钟，从 8 个问题变成 5 个，篇幅超了一半），所以这种情况不再反复改
-  const triedBefore = serious.filter((i) => unfixable.includes(i.description))
-  if (serious.every((i) => unfixable.includes(i.description))) {
+  // 修过一次仍没改好的问题（unfixable），不再自动修。同一个问题这次的说法可能和上次略有不同，按"是不是同一个问题"来比
+  const wasTried = (issue: ConsistencyIssue): boolean => unfixable.some((d) => sameIssue(d, issue.description))
+  const triedBefore = serious.filter(wasTried)
+  // 调用方认为上一轮修稿确实改好了一部分问题时，会让这里再改一次（换一种改法，见下）
+  const again = !!opts.retryTried?.()
+  if (serious.every(wasTried) && !again) {
     onProgress?.(`${label}有 ${serious.length} 个问题上次自动修改后仍然存在，不再反复修改`)
     return 'failed'
   }
@@ -1061,10 +1141,23 @@ export async function reviewOneChapter(
     const fixHint = triedBefore.length
       ? '注意：下面这些问题上一次已经自动改过一次，但审校还是指出它们存在。请换一种改法（换一处原文，或把补充写进相邻的叙述/动作里），不要把上一次没起作用的改法原样再来一遍。'
       : ''
-    let fixed = remaining.length ? await fixChapter(text, remaining, fixHint) : ''
+    let fixed = ''
+    // 这次修稿有没有用过"重写相关段落"的办法：用过就不再重复用
+    let rewroteParagraphs = false
+    if (again) {
+      // 第二次修稿：上次用的是精确替换，这次反过来，先重写和问题有关的那几段（一种不同的改法），
+      // 改不出来再退回精确替换
+      rewroteParagraphs = true
+      const rewritten = await fixByParagraphs(text, remaining)
+      if (rewritten) {
+        onProgress?.(`${label}上次精确替换没能改好的问题，这次重写了和它们有关的段落`)
+        fixed = rewritten
+      }
+    }
+    if (!fixed) fixed = remaining.length ? await fixChapter(text, remaining, fixHint) : ''
     // 精确替换改不动（模型给不出能对上原文的修改）时，退一步换一种改法：只重写和问题有关的那几段，
     // 其余段落一字不动。像"人物动机没交代"这种要把一整段重新组织的问题，精确替换常常改不出来
-    if (remaining.length && (!fixed || fixed === text)) {
+    if (remaining.length && (!fixed || fixed === text) && !rewroteParagraphs) {
       const rewritten = await fixByParagraphs(text, remaining)
       if (rewritten) {
         onProgress?.(`${label}精确替换没能改好，改为重写了和问题有关的段落`)

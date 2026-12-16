@@ -987,7 +987,34 @@ export function sameIssue(a: string, b: string): boolean {
   }
   const ratio = prev[y.length] / short
   // 长句（12 字及以上）八成相同就算同一条；短句（6~11 字）字数少，要求九成相同才算
-  return ratio >= (short < 12 ? 0.9 : 0.8)
+  if (ratio >= (short < 12 ? 0.9 : 0.8)) return true
+  // 同一个问题换一种说法再报一遍时，按顺序对得上的字可能不到八成，但"复印件""存折"这些人名、物件名会反复出现。
+  // 长句再比一比相邻两字相同的占多少：两句合起来四成以上相同，也算同一条
+  return short >= 12 && bigramOverlap(x, y) >= 0.4
+}
+
+/**
+ * 两句里相邻两个字相同的地方占多少（0~1）：两句完全一样时是 1，一处相同的字都没有时是 0
+ */
+function bigramOverlap(x: string, y: string): number {
+  const counts = new Map<string, number>()
+  for (let i = 0; i + 1 < x.length; i++) {
+    const pair = x.slice(i, i + 2)
+    counts.set(pair, (counts.get(pair) || 0) + 1)
+  }
+  let same = 0
+  let yPairs = 0
+  for (let i = 0; i + 1 < y.length; i++) {
+    yPairs++
+    const pair = y.slice(i, i + 2)
+    const left = counts.get(pair) || 0
+    if (left > 0) {
+      same++
+      counts.set(pair, left - 1)
+    }
+  }
+  const xPairs = Math.max(0, x.length - 1)
+  return xPairs + yPairs ? (2 * same) / (xPairs + yPairs) : 0
 }
 
 /**
