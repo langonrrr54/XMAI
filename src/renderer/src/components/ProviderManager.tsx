@@ -96,6 +96,7 @@ function ModelField({
   defaultEffort = '',
   effortValue = '',
   onEffortChange,
+  unknownModel = false,
   onChange
 }: {
   label: string
@@ -108,6 +109,8 @@ function ModelField({
   defaultEffort?: string
   effortValue?: string
   onEffortChange?: (v: string) => void
+  /** 填的模型不在已拉取的列表里：没有档位可选，给个提示 */
+  unknownModel?: boolean
   onChange: (v: string) => void
 }): React.ReactNode {
   const chip = (active: boolean): string =>
@@ -164,6 +167,9 @@ function ModelField({
                 {defaultEffort === e ? ' ★' : ''}
               </button>
             ))}
+            {unknownModel && (
+              <span className="text-[10px] leading-relaxed text-warn">模型不在已拉取的列表里，没有档位可选（从右侧下拉选一个模型，或重新拉取模型列表）</span>
+            )}
           </div>
         )}
       </div>
@@ -392,13 +398,15 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
   // 一格选了档，别的格子不会跟着变。某一格没单独选过、用的又是默认模型（比如写作模型留空）时，沿用「默认模型」那格选的档；
   // 在那一格点过「默认」就按它自己的来（存一个空字符串做标记）
   type EffortRole = 'default' | 'planner' | 'writer' | 'summarizer' | 'judge'
-  const effortsOf = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; value: string } => {
+  const effortsOf = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; value: string; unknownModel: boolean } => {
     const effModel = modelValue || form.models.default
     const a = abilities.find((x) => x.id === effModel)
     const map = (form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}
     const hasOwn = Object.prototype.hasOwnProperty.call(map, role)
     const inherit = !hasOwn && role !== 'default' && effModel === form.models.default ? map.default || '' : ''
-    return { efforts: a?.efforts || [], defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit }
+    // 拉取过模型列表、但这格填的模型不在里面：没有档位可选（比如旧模型名已经下线），给用户一个提示
+    const unknownModel = !!modelValue && abilities.length > 0 && !abilities.some((x) => x.id === modelValue)
+    return { efforts: a?.efforts || [], defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit, unknownModel }
   }
   const patchEffort = (role: EffortRole, v: string): void => {
     const cur = { ...((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}) }
@@ -407,9 +415,12 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
     patchForm({ models: { ...form.models, reasoningEfforts: cur } })
   }
   // 直接铺给 ModelField 的思考档位属性：这个用途格子的档、默认档、当前选的档
-  const effortProps = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; effortValue: string; onEffortChange: (v: string) => void } => {
-    const { efforts, defaultEffort, value } = effortsOf(role, modelValue)
-    return { efforts, defaultEffort, effortValue: value, onEffortChange: (v) => patchEffort(role, v) }
+  const effortProps = (
+    role: EffortRole,
+    modelValue: string
+  ): { efforts: string[]; defaultEffort: string; effortValue: string; unknownModel: boolean; onEffortChange: (v: string) => void } => {
+    const { efforts, defaultEffort, value, unknownModel } = effortsOf(role, modelValue)
+    return { efforts, defaultEffort, effortValue: value, unknownModel, onEffortChange: (v) => patchEffort(role, v) }
   }
 
   return (
