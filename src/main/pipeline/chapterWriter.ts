@@ -157,6 +157,39 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
   if (content.length < target * 0.6) {
     opts.onPhase?.('short', `正文偏短：${content.length} 字（目标 ${target}）`)
   }
+  // 写超了也要管：一章 2000~2500 字最合适。实测同一套提示，有的章一口气写了三千五百多字（超了四成），
+  // 以前只管偏短、不管偏长。超过上限一成五以上时压缩一次：保留全部节拍和结尾钩子，只删重复和闲笔。
+  // 压缩结果篇幅不合适就不采用，保留原来写好的正文
+  const written = content.replace(/\s/g, '').length
+  if (written > range.max * 1.15) {
+    opts.onPhase?.('condense', `正文偏长（${written} 字，超过 ${range.max} 字），压缩中`)
+    try {
+      const squeezed = await chatStream(
+        settings.model,
+        [
+          { role: 'system', content: `${P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale, chapterNo)}\n\n${P.condenseChapterSystem(range.min, range.max)}` },
+          { role: 'user', content: P.condenseChapterUserPrompt(goal, beats, content) }
+        ],
+        {
+          purpose: 'writer',
+          temperature: settings.model.temperature,
+          // 压缩途中不把生成的文字当作这一章的正文：中断时保留的是原来写好的整章
+          signal: opts.signal
+        }
+      )
+      const text = cleanNovelText(squeezed.content, chapterNo)
+      const len = text.replace(/\s/g, '').length
+      if (text && len >= range.min * 0.95 && len <= range.max * 1.1) {
+        content = text
+        opts.onPhase?.('condense', `已压缩到 ${len} 字`)
+      } else {
+        opts.onPhase?.('condense-failed', `压缩后的篇幅不合适（${len} 字），保留原来的正文`)
+      }
+    } catch (err) {
+      if (opts.signal?.aborted) throw err
+      opts.onPhase?.('condense-failed', `压缩未完成：${(err as Error).message}，保留原来的正文`)
+    }
+  }
 
   // 5) 落库
   const { volumeNo } = volumeOfChapter(opts.bookId, chapterNo)

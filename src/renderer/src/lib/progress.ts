@@ -13,6 +13,9 @@ const STEP_DONE: Record<string, number> = {
   'writing': 0.6,
   'extend': 0.6,
   'extend-failed': 0.6,
+  // 写超了字数时的压缩（保留全部节拍和结尾）
+  'condense': 0.6,
+  'condense-failed': 0.6,
   'short': 0.6,
   // 写完正文后先确认结尾是完整的（没写完就接着写完），再往下做别的工序
   'ending': 0.66,

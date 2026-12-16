@@ -712,21 +712,100 @@ export function applyEdits(content: string, edits: TextEdit[]): { text: string; 
  * 根据问题清单修稿：返回修改后的正文。
  * 模型只给出要改的几处，由软件精确替换；一处都改不了时返回空字符串，表示没有修改。
  */
-export async function fixChapter(content: string, issues: ConsistencyIssue[]): Promise<string> {
+export async function fixChapter(content: string, issues: ConsistencyIssue[], hint = ''): Promise<string> {
   if (!issues.length) return ''
   const settings = loadSettings().model
-  const res = await chat(settings, [
-    { role: 'system', content: P.fixPatchSystem() },
-    { role: 'user', content: P.fixPatchUserPrompt(content, issues) }
-  ], {
-    purpose: 'judge',
-    temperature: 0.2,
-    // 只输出修改清单，篇幅很短
-    json: true
-  })
-  const data = extractJson<{ edits?: TextEdit[] }>(res.content)
-  const result = applyEdits(content, Array.isArray(data?.edits) ? data.edits : [])
-  return result ? result.text : ''
+  let lastError: unknown = null
+  // 最多试两次：模型第一遍可能漏掉某个问题、抄的原文对不上正文、或者 JSON 写坏。
+  // 没改出东西就再问一次：第二次告诉它上一次的修改没法用，温度略高一点换一种说法，
+  // 像"人物动机没交代"这类问题要求它就在相关句子后面补一句心理活动或理由
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const userPrompt =
+        P.fixPatchUserPrompt(content, issues) +
+        (hint ? `\n\n${hint}` : '') +
+        (attempt === 0
+          ? ''
+          : '\n\n注意：上一次给出的修改没法采用（原文对不上正文、没有给出修改，或判断成不能小改）。请重新仔细看正文，必须给出「原文→改成」的修改；原文要一字不差地从正文里原样抄出、在正文里只出现一次。如果问题需要补一句人物的心理活动或理由（比如动机没交代），就把它写在相关动作或对白后面的同一段里，一句话即可。')
+      const res = await chat(settings, [
+        { role: 'system', content: P.fixPatchSystem() },
+        { role: 'user', content: userPrompt }
+      ], {
+        purpose: 'judge',
+        temperature: attempt === 0 ? 0.2 : 0.35,
+        // 只输出修改清单，篇幅很短
+        json: true
+      })
+      const data = extractJson<{ edits?: TextEdit[] }>(res.content)
+      const result = applyEdits(content, Array.isArray(data?.edits) ? data.edits : [])
+      if (result && result.text !== content) return result.text
+      lastError = null
+    } catch (err) {
+      lastError = err
+      // 请求本身失败时 chat 已经重试过了，没必要在这里再试；只有回复解析不出 JSON 才换一次重来
+      const parseError = err instanceof Error && /JSON/.test(err.message)
+      if (!parseError) break
+    }
+  }
+  if (lastError) throw lastError
+  return ''
+}
+
+/**
+ * 精确替换改不动时的第二种改法：只重写和问题有关的那几段，其余段落一字不动。
+ * 像"人物动机没交代"这类问题，要把一整段重新组织（补一句心理、调一下顺序），只靠"原文→改成"的精确替换常常改不出来。
+ * 模型给出"第几段 → 改写后的整段"；每段改写后不少于原长度的一半、不多出 120 字以上，整章篇幅变化不超过 ±10%，否则不采用。
+ * 改不了（模型没给出能用的段落、或请求出错）时返回空字符串
+ */
+export async function fixByParagraphs(content: string, issues: ConsistencyIssue[]): Promise<string> {
+  if (!issues.length || !content.trim()) return ''
+  const settings = loadSettings().model
+  // 段落按空行分开；一段内部的单个换行保留
+  const paragraphs = content.split(/\n\s*\n/)
+  const numbered = paragraphs.map((p, i) => `【第 ${i + 1} 段】${p}`).join('\n\n')
+  try {
+    const res = await chat(settings, [
+      { role: 'system', content: P.fixParagraphSystem() },
+      { role: 'user', content: P.fixParagraphUserPrompt(numbered, issues) }
+    ], { purpose: 'judge', temperature: 0.3, json: true })
+    const data = extractJson<{ paragraphs?: { no?: number; paragraph?: string; replacement?: string }[] }>(res.content)
+    const list = Array.isArray(data?.paragraphs) ? data.paragraphs : []
+    const out = [...paragraphs]
+    const used = new Set<number>()
+    let changed = 0
+    for (const item of list) {
+      // 一段改写只能是一段：模型在改写里另起段落的话，并成一段，免得段落越改越多
+      const replacement = String(item?.replacement ?? '').replace(/\n\s*\n+/g, '\n').trim()
+      if (!replacement) continue
+      let index = -1
+      const no = Number(item?.no)
+      if (Number.isInteger(no) && no >= 1 && no <= paragraphs.length) index = no - 1
+      else if (item?.paragraph) {
+        const key = String(item.paragraph).trim()
+        const hits = paragraphs.map((p, i) => (p.trim() === key ? i : -1)).filter((i) => i >= 0)
+        if (hits.length === 1) index = hits[0]
+      }
+      if (index < 0 || used.has(index)) continue
+      // 每段改写后：不能缩到原来的一半以下（会把这一段的内容改丢），也不能比原来长出 120 字以上
+      // （补一句心理、一句理由够用了；长出一大段多半是借机加戏）。很短的段落要补一句话时常常会超过原长两倍，所以不按倍数算
+      const originalLen = paragraphs[index].replace(/\s/g, '').length
+      const newLen = replacement.replace(/\s/g, '').length
+      if (originalLen > 0 && (newLen < originalLen * 0.5 || newLen > originalLen + 120)) continue
+      out[index] = replacement
+      used.add(index)
+      changed++
+    }
+    if (!changed) return ''
+    const result = out.join('\n\n')
+    const before = content.replace(/\s/g, '').length
+    const after = result.replace(/\s/g, '').length
+    // 整章篇幅变化不超过 10%（另留 60 字的余量，很短的章节补一句话也会超过一成）
+    if (before === 0 || after < before * 0.9 || after > before * 1.1 + 60) return ''
+    return result
+  } catch (err) {
+    console.warn('[review] 段落重写修稿未完成', err)
+    return ''
+  }
 }
 
 /** 补写结尾的结果 */
@@ -961,19 +1040,37 @@ export async function reviewOneChapter(
   }
   memoryRepo.add(book.id, 'review', `${label}审校：${serious.map((i) => i.description).join('；')}`, 2)
   if (opts.allowFix === false) return 'failed'
-  // 这一章的问题都是"改过一次还没改好"的：留给用户，不再自动改
+  // 上次改过一次还没改好的问题（unfixable）。实测：剩下的全是这类问题时还反复改，正文会越改越长、
+  // 问题越改越多（一次实测改了 36 分钟，从 8 个问题变成 5 个，篇幅超了一半），所以这种情况不再反复改
+  const triedBefore = serious.filter((i) => unfixable.includes(i.description))
   if (serious.every((i) => unfixable.includes(i.description))) {
-    onProgress?.(`${label}有 ${serious.length} 个问题上次自动修改后仍然存在，不再自动修改，请在章节页手动处理`)
+    onProgress?.(`${label}有 ${serious.length} 个问题上次自动修改后仍然存在，不再反复修改`)
     return 'failed'
   }
-  onProgress?.(`${label}审校发现 ${serious.length} 个问题，正在自动修稿…`)
+  onProgress?.(
+    triedBefore.length
+      ? `${label}审校发现 ${serious.length} 个问题（其中 ${triedBefore.length} 个上次改过还在），正在自动修稿…`
+      : `${label}审校发现 ${serious.length} 个问题，正在自动修稿…`
+  )
   try {
     // 低等级的问题也一起修：留着它们，章节就一直挂着"问题未解决"，不算写完可直接发布
     const fixable = issues
     // 结尾已经补上时，审校之前报的"这一章没有写完"就不成问题了，不再交给修改。
     // 它的说法每次不同，所以把提到"没有写完"的都去掉
     const remaining = text === chapter.content ? fixable : fixable.filter((i) => !/没有写完|未写完|没写完|停在半截|戛然而止|正文.{0,12}截断/.test(`${i.description} ${i.evidence}`))
-    const fixed = remaining.length ? await fixChapter(text, remaining) : ''
+    const fixHint = triedBefore.length
+      ? '注意：下面这些问题上一次已经自动改过一次，但审校还是指出它们存在。请换一种改法（换一处原文，或把补充写进相邻的叙述/动作里），不要把上一次没起作用的改法原样再来一遍。'
+      : ''
+    let fixed = remaining.length ? await fixChapter(text, remaining, fixHint) : ''
+    // 精确替换改不动（模型给不出能对上原文的修改）时，退一步换一种改法：只重写和问题有关的那几段，
+    // 其余段落一字不动。像"人物动机没交代"这种要把一整段重新组织的问题，精确替换常常改不出来
+    if (remaining.length && (!fixed || fixed === text)) {
+      const rewritten = await fixByParagraphs(text, remaining)
+      if (rewritten) {
+        onProgress?.(`${label}精确替换没能改好，改为重写了和问题有关的段落`)
+        fixed = rewritten
+      }
+    }
     // 修稿只改和问题有关的词句，篇幅不应该有明显变化。
     // 明显变短说明改写不完整；明显变长说明模型借修稿之名加了新内容。两种情况都不采用，保留原正文
     // 接着写了结尾的那一部分不算在内：它是特意补上的

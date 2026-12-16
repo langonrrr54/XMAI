@@ -498,6 +498,30 @@ export function continueChapterUserPrompt(input: {
     .join('\n\n')
 }
 
+/**
+ * 把写超了的一章压回字数范围：情节、人物、节拍都不变，保留结尾钩子，只删重复和闲笔。
+ * 和写作提示拼在一起用（文风、题材写法、像真人写的这些要求都还在）
+ */
+export function condenseChapterSystem(minWords: number, maxWords: number): string {
+  return [
+    `【这一次的任务：压缩篇幅】下面给出的这一章写超了字数。请在情节、人物、节拍都不变的前提下，把它压缩到 ${minWords}~${maxWords} 个汉字。`,
+    '- 大纲安排的每一件事都要保留，结尾的钩子必须保住（可以精简说法，不能删掉或换成别的结尾）。',
+    '- 删掉的是：重复的描写、与主线无关的闲笔、过多的环境和心理铺陈、意思重复的句子；啰嗦的说法改简洁。',
+    '- 不要新增任何情节、对话、人物或设定，不要提前写后面章节的内容。',
+    '- 压缩后仍然要是完整、通顺的一章。直接输出压缩后的正文，不要解释。'
+  ].join('\n')
+}
+
+export function condenseChapterUserPrompt(goal: string, beats: string[], content: string): string {
+  return [
+    goal ? `【本章任务】${goal}` : '',
+    beats.length ? `【本章节拍】\n${beats.map((b, i) => `${i + 1}. ${b}`).join('\n')}` : '',
+    `【需要压缩的正文】\n${content}`
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
 /* ------------------------- 审校 ------------------------- */
 
 export function reviewSystem(workType: 'novel' | 'short', chapterNo: number, genre = ''): string {
@@ -784,6 +808,7 @@ export function fixPatchSystem(): string {
     '- 保持原文的确定程度：原文是人物的推测、疑问或不确定的判断（"也许""像是""大概""只能说""他怀疑"），改完之后仍然要是推测、疑问或不确定的判断，不能改成确定的事实。不要替人物下结论，也不要把原文没有证实的猜测写成已经证实。',
     '- 只改问题清单点名的地方。问题清单没有提到的句子，即使你觉得可以写得更好，也不要动。',
     '- 补的解释要简短、自然，和上下文接得上，读者看不出这里改过。',
+    '- 人物动机没交代、缺少心理活动这类问题：在相关的动作或对白后面补一句简短的心理活动或理由（一句话以内），让读者看明白他为什么这样做；不要写成大段解释。',
     '- 不要新增情节、对话、人物或道具，不要删除与问题无关的内容，不要改变故事的走向。',
     '- 能用改一个词、一个数字解决的，就不要改一整句；但小改动解决不了的问题，不要只改几个字敷衍过去。',
     '',
@@ -800,6 +825,35 @@ export function fixPatchUserPrompt(content: string, issues: ConsistencyIssue[]):
     .map((i, n) => `${n + 1}. [${i.type}/${i.severity}] ${i.description}｜证据：${i.evidence}｜建议：${i.suggestion}`)
     .join('\n')
   return `【问题清单】\n${list}\n\n【正文】\n${content}\n\n请指出需要修改的地方。`
+}
+
+/**
+ * 第二种修稿方式：精确替换改不动时，只重写和问题有关的那几段。
+ * 正文已经按段编号，模型只需要回答"第几段改成什么"
+ */
+export function fixParagraphSystem(): string {
+  return [
+    '你是小说修稿编辑。下面给你一份问题清单和一段按段编好号的正文。',
+    '你只需要重写其中和问题有关的几段：指出"第几段"，并写出这一段改写后的完整内容。其余段落一个字都不要动。',
+    '',
+    '【规则】',
+    '- 只重写解决问题必须改的段落，能少改就少改；没有被你列出的段落会原样保留。',
+    '- 改写后的段落要真正解决问题：人物动机、心理没交代的，就在这一段的动作或对白后面补一句简短的心理活动或理由（一句话以内）；前后照应不上的，把这一段的说法改得和上下文一致。',
+    '- 保持原来的人称、语气和文风，读起来要和前后段落接得上，看不出这里改过。',
+    '- 不新增情节、人物、道具，不改变故事的走向，不删掉这一段里和问题无关的内容。',
+    '- 每一段改写后的长度要在原来那段的一半到两倍之间：不要把一段缩成一句话，也不要借机把一段扩写成一大段。',
+    '- 一段改写后仍然是一段，不要在中间空行另起段落。',
+    '',
+    '输出一个 JSON 对象：{"paragraphs":[{"no":段落的编号,"replacement":"这一段改写后的完整内容"}]}',
+    'no 是正文里【第 N 段】的那个数字。只输出这个 JSON，不要输出其它文字。'
+  ].join('\n')
+}
+
+export function fixParagraphUserPrompt(numberedParagraphs: string, issues: ConsistencyIssue[]): string {
+  const list = issues
+    .map((i, n) => `${n + 1}. [${i.type}/${i.severity}] ${i.description}｜证据：${i.evidence}｜建议：${i.suggestion}`)
+    .join('\n')
+  return `【问题清单】\n${list}\n\n【正文（已按段编号）】\n${numberedParagraphs}\n\n请指出要重写哪几段，并写出改写后的整段。`
 }
 
 export function fixSystem(): string {
