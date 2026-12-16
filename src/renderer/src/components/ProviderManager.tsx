@@ -110,46 +110,62 @@ function ModelField({
   onEffortChange?: (v: string) => void
   onChange: (v: string) => void
 }): React.ReactNode {
+  const chip = (active: boolean): string =>
+    `rounded-full border px-2 py-0.5 font-mono text-[10.5px] leading-none transition ${
+      active ? 'border-accent/70 bg-accent/15 text-accent' : 'border-line/12 bg-fg/[0.02] text-fg/45 hover:border-line/25 hover:text-fg/80'
+    }`
   return (
     <Field label={label} hint={hint}>
-      <div className="flex gap-1.5">
-        <input
-          className="input min-w-0 font-mono text-[12px]"
-          value={value}
-          placeholder={placeholder}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        <select
-          className="input w-[124px] shrink-0 text-[11px]"
-          value=""
-          onChange={(e) => {
-            if (e.target.value) onChange(e.target.value)
-          }}
-          disabled={models.length === 0}
-          title={models.length ? '从已拉取的模型中选择' : '先点「拉取模型列表」'}
-        >
-          <option value="">{models.length ? '选择模型' : '无列表'}</option>
-          {models.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-        <select
-          className="input w-[108px] shrink-0 text-[11px]"
-          value={effortValue}
-          onChange={(e) => onEffortChange?.(e.target.value)}
-          disabled={!onEffortChange}
-          title="思考强度（每个模型各设各的）：想得越久答得越稳，也越慢。留「跟随默认」= 不指定，让模型用它自己的默认档；★ 是模型自己报的默认档。档名（low/high/max 或 light/high/extra_high 等）由模型服务提供，不同模型不一样"
-        >
-          <option value="">跟随默认</option>
-          {efforts.map((e) => (
-            <option key={e} value={e}>
-              {e}
-              {defaultEffort === e ? ' ★' : ''}
-            </option>
-          ))}
-        </select>
+      <div className="space-y-1.5">
+        <div className="flex gap-1.5">
+          <input
+            className="input min-w-0 font-mono text-[12px]"
+            value={value}
+            placeholder={placeholder}
+            onChange={(e) => onChange(e.target.value)}
+          />
+          <select
+            className="input w-[124px] shrink-0 text-[11px]"
+            value=""
+            onChange={(e) => {
+              if (e.target.value) onChange(e.target.value)
+            }}
+            disabled={models.length === 0}
+            title={models.length ? '从已拉取的模型中选择' : '先点「拉取模型列表」'}
+          >
+            <option value="">{models.length ? '选择模型' : '无列表'}</option>
+            {models.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </div>
+        {onEffortChange && (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="mr-0.5 text-[10px] text-fg/30">思考档位</span>
+            <button
+              type="button"
+              className={chip(effortValue === '')}
+              onClick={() => onEffortChange('')}
+              title="不指定思考档位，让模型用它自己的默认档"
+            >
+              默认
+            </button>
+            {efforts.map((e) => (
+              <button
+                key={e}
+                type="button"
+                className={chip(effortValue === e)}
+                onClick={() => onEffortChange(e)}
+                title={defaultEffort === e ? `${e}（模型默认档）` : e}
+              >
+                {e}
+                {defaultEffort === e ? ' ★' : ''}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </Field>
   )
@@ -743,7 +759,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
           </div>
 
           <p className="text-[10.5px] leading-relaxed text-fg/30">
-            每个模型格子最右边的下拉是「思考强度」（每个模型各设各的）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「跟随默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
+            每个模型格子下面的「思考档位」小按钮（每个模型各设各的）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
           </p>
 
           <div className="grid gap-3 md:grid-cols-2">
