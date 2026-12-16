@@ -145,7 +145,7 @@ function headers(settings: ModelSettings): Record<string, string> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** 从任意文本中提取第一个 JSON 对象/数组（容错模型输出） */
+/** 从任意文本中提取第一个能解析成 JSON 的对象/数组（容错模型输出） */
 export function extractJson<T = unknown>(text: string): T {
   const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '')
   try {
@@ -153,38 +153,41 @@ export function extractJson<T = unknown>(text: string): T {
   } catch {
     /* 继续尝试括号匹配 */
   }
-  const startObj = cleaned.indexOf('{')
-  const startArr = cleaned.indexOf('[')
-  const start = startObj === -1 ? startArr : startArr === -1 ? startObj : Math.min(startObj, startArr)
-  if (start === -1) throw new LlmError('模型未返回合法 JSON', 0, text.slice(0, 500))
-  const open = cleaned[start]
-  const close = open === '{' ? '}' : ']'
-  let depth = 0
-  let inStr = false
-  let esc = false
-  for (let i = start; i < cleaned.length; i++) {
-    const ch = cleaned[i]
-    if (inStr) {
-      if (esc) esc = false
-      else if (ch === '\\') esc = true
-      else if (ch === '"') inStr = false
-      continue
-    }
-    if (ch === '"') inStr = true
-    else if (ch === open) depth++
-    else if (ch === close) {
-      depth--
-      if (depth === 0) {
-        const slice = cleaned.slice(start, i + 1)
-        try {
-          return JSON.parse(slice) as T
-        } catch (e) {
-          throw new LlmError('JSON 解析失败', 0, String(e))
+  // 模型偶尔在最前面写一段解释（里面也可能带括号），从第一个括号起配对会配错或配不满。
+  // 所以每个 { / [ 起点都试一次括号配对并解析，返回第一个能解析成功的
+  let candidates = 0
+  for (let start = 0; start < cleaned.length; start++) {
+    const open = cleaned[start]
+    if (open !== '{' && open !== '[') continue
+    if (++candidates > 60) break
+    const close = open === '{' ? '}' : ']'
+    let depth = 0
+    let inStr = false
+    let esc = false
+    for (let i = start; i < cleaned.length; i++) {
+      const ch = cleaned[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (ch === '\\') esc = true
+        else if (ch === '"') inStr = false
+        continue
+      }
+      if (ch === '"') inStr = true
+      else if (ch === open) depth++
+      else if (ch === close) {
+        depth--
+        if (depth === 0) {
+          try {
+            return JSON.parse(cleaned.slice(start, i + 1)) as T
+          } catch {
+            /* 这个起点不行，试下一个 */
+          }
+          break
         }
       }
     }
   }
-  throw new LlmError('模型输出 JSON 不完整', 0, text.slice(-500))
+  throw new LlmError('模型未返回合法 JSON', 0, text.slice(-500))
 }
 
 /** 非流式对话 */

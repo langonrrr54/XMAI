@@ -111,38 +111,42 @@ export async function summarizeChapter(
         .slice(0, 40)
         .map((b) => ({ name: b.name, state: b.state || {} }))
     : []
-  try {
-    const res = await chat(settings, [
-      { role: 'system', content: P.summarySystem() },
-      { role: 'user', content: P.summaryUserPrompt(chapterNo, title, content, openNames, knownNames, currentStates) }
-    ], { purpose: 'summarizer', temperature: 0.2,  json: true })
-    const data = extractJson<ChapterDigest>(res.content)
-    return {
-      summary: data.summary || '',
-      keyEvents: Array.isArray(data.keyEvents) ? data.keyEvents.slice(0, 10) : [],
-      stateUpdates: Array.isArray(data.stateUpdates) ? data.stateUpdates : [],
-      facts: Array.isArray(data.facts) ? data.facts : [],
-      foreshadowPlanted: Array.isArray(data.foreshadowPlanted) ? data.foreshadowPlanted : [],
-      foreshadowResolved: Array.isArray(data.foreshadowResolved) ? data.foreshadowResolved : [],
-      nextHook: data.nextHook || '',
-      searchTerms: Array.isArray(data.searchTerms) ? data.searchTerms.slice(0, 16).map(String) : []
+  // 模型偶尔会把 JSON 写坏（多了没转义的引号、前面带解释带括号……），解析不了时隔一会儿重试一次，
+  // 不要一次解析失败就直接降级成截取正文的摘要（那样这一章的状态/事实/伏笔/检索词都会丢）
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await chat(settings, [
+        { role: 'system', content: P.summarySystem() },
+        { role: 'user', content: P.summaryUserPrompt(chapterNo, title, content, openNames, knownNames, currentStates) }
+      ], { purpose: 'summarizer', temperature: attempt === 0 ? 0.2 : 0.1, json: true })
+      const data = extractJson<ChapterDigest>(res.content)
+      return {
+        summary: data.summary || '',
+        keyEvents: Array.isArray(data.keyEvents) ? data.keyEvents.slice(0, 10) : [],
+        stateUpdates: Array.isArray(data.stateUpdates) ? data.stateUpdates : [],
+        facts: Array.isArray(data.facts) ? data.facts : [],
+        foreshadowPlanted: Array.isArray(data.foreshadowPlanted) ? data.foreshadowPlanted : [],
+        foreshadowResolved: Array.isArray(data.foreshadowResolved) ? data.foreshadowResolved : [],
+        nextHook: data.nextHook || '',
+        searchTerms: Array.isArray(data.searchTerms) ? data.searchTerms.slice(0, 16).map(String) : []
+      }
+    } catch (err) {
+      console.warn(`[memory] 摘要生成失败（第 ${attempt + 1} 次）${attempt === 0 ? '，重试一次' : '，使用降级方案'}`, err)
     }
-  } catch (err) {
-    console.warn('[memory] 摘要生成失败，使用降级方案', err)
-    // 降级也要留下可检索的东西：截取更长的正文 + 抽高频词做检索词，
-    // 否则这一章在长程检索里等于不存在，后续写作会「忘记」它。
-    const plain = content.replace(/\s+/g, '')
-    const terms = fallbackTerms(content)
-    return {
-      summary: plain.slice(0, 500),
-      keyEvents: [],
-      stateUpdates: [],
-      facts: [],
-      foreshadowPlanted: [],
-      foreshadowResolved: [],
-      nextHook: '',
-      searchTerms: terms
-    }
+  }
+  // 两次都失败才降级：降级也要留下可检索的东西，截取更长的正文 + 抽高频词做检索词，
+  // 否则这一章在长程检索里等于不存在，后续写作会「忘记」它。
+  const plain = content.replace(/\s+/g, '')
+  const terms = fallbackTerms(content)
+  return {
+    summary: plain.slice(0, 500),
+    keyEvents: [],
+    stateUpdates: [],
+    facts: [],
+    foreshadowPlanted: [],
+    foreshadowResolved: [],
+    nextHook: '',
+    searchTerms: terms
   }
 }
 
