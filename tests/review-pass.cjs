@@ -186,7 +186,13 @@ test('the review instructions ask for times, durations and amounts to be worked 
  *   rewrite), and nothing after that
  */
 function startPolicyStub(mode, severity = 'low') {
-  const state = { exactFixes: 0, paragraphFixes: 0, fullReviews: 0, rechecks: 0, lastRecheck: '', lastFixRequest: '' }
+  const state = { exactFixes: 0, paragraphFixes: 0, fullReviews: 0, rechecks: 0, lastRecheck: '', lastFixRequest: '', rewrites: 0, writePrompts: [] }
+  const sse = (res, text) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    for (const piece of text.match(/.{1,20}/gs) || []) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`)
+    res.write('data: [DONE]\n\n')
+    res.end()
+  }
   const first = { type: 'logic', severity: 'high', description: '时刻对不上：22:59 到 23:41 是 42 分钟，正文却说九十五分钟', evidence: '正好九十五分钟', suggestion: '改成四十二分钟' }
   const second = { type: 'logic', severity, description: '称谓前后不一致：前面叫沈老板，后面叫沈师傅，读者会以为是两个人', evidence: '', suggestion: '统一叫沈老板' }
   const server = http.createServer((req, res) => {
@@ -194,6 +200,20 @@ function startPolicyStub(mode, severity = 'low') {
     req.on('data', (c) => (raw += c))
     req.on('end', () => {
       const body = raw ? JSON.parse(raw) : {}
+      // Writing the chapter again: a streaming request from the writer model
+      if (body.stream) {
+        const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+        const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
+        // The app asks for a continuation when the text comes out short: answer with nothing
+        if (/紧接着往下写/.test(system)) return sse(res, '')
+        state.rewrites++
+        state.writePrompts.push(user)
+        return sse(res, Array.from({ length: 40 }, (_, i) => `沈一舟又数了一遍箱子，这是第${i + 1}遍，一共二百一十箱。`).join('\n\n'))
+      }
+      if (body.model === 'stub-planner') {
+        // The chapter in this test was never planned; writing it again starts by making an outline for it
+        return reply(res, 200, chatOk(JSON.stringify({ chapters: [{ title: '清点', goal: '把箱子数清楚', beats: ['推门', '数箱', '签字'] }] })))
+      }
       if (body.model !== 'stub-judge') return reply(res, 500, { error: { message: 'stub failure' } })
       const system = (body.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n')
       const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
@@ -209,8 +229,14 @@ function startPolicyStub(mode, severity = 'low') {
         const sentence = /【正文】\n([\s\S]*?)。/.exec(user)?.[1] + '。' || ''
         return reply(res, 200, chatOk(JSON.stringify({ edits: [{ original: sentence, replacement: sentence.replace('一百二十', '一百三十') }] })))
       }
-      const issues =
-        mode === 'stuck' ? [second] : state.paragraphFixes > 0 ? [] : state.exactFixes > 0 ? [second] : [first, second]
+      // - rewrite: like progress, but the second problem is still there after the second fix, and only disappears
+      //   once the chapter has been written again
+      let issues
+      if (mode === 'stuck') issues = [second]
+      else if (state.rewrites > 0) issues = []
+      else if (state.exactFixes === 0) issues = [first, second]
+      else if (state.paragraphFixes > 0 && mode !== 'rewrite') issues = []
+      else issues = [second]
       if (/【待审章节正文】/.test(user)) {
         // A re-check after a fix says so in its request; a full review does not
         if (/修改之后的复核/.test(user)) {
@@ -289,6 +315,35 @@ test('when the first fix solved part of the problems, the rest get a second fix 
   assert.equal(stub.state.rechecks, 2, 'one re-check after each fix')
   assert.match(stub.state.lastRecheck, /修改之后的复核/, 'the re-check says it is a re-check')
   assert.match(stub.state.lastRecheck, /（第 1 段）/, 'and lists the paragraphs that were changed')
+})
+
+test('a chapter whose serious problems survive two automatic fixes is written again, told what to avoid', async (t) => {
+  const stub = await startPolicyStub('rewrite', 'medium')
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  useParagraphs(R)
+  const { saveSettings } = await load('src/main/settings.ts')
+  saveSettings({
+    model: { baseUrl: stub.base, apiKey: 'test-key', models: { default: 'stub', judge: 'stub-judge', writer: 'stub-writer', planner: 'stub-planner', embedding: '' } },
+    writing: { autoReview: true, consistencyCheck: true, autoDeAi: false }
+  })
+
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  const logs = []
+  writingRunner.on('event', (e) => {
+    if (e.type === 'log') logs.push(e.message)
+  })
+
+  await runPass()
+
+  // First fix solves the serious problem but not the medium one; the second fix does not solve it either
+  assert.ok(stub.state.exactFixes >= 2 && stub.state.paragraphFixes >= 1, 'the chapter was fixed twice before anything else was tried')
+  assert.equal(stub.state.rewrites, 1, 'the chapter is written again, once\n' + logs.join('\n'))
+  assert.match(stub.state.writePrompts[0], /这一版必须避免/, 'the writer is told that these problems must be avoided')
+  assert.match(stub.state.writePrompts[0], /称谓前后不一致/, 'and is given the problem that survived')
+  const chapter = R.chapterRepo.getByNo('book', 1)
+  assert.match(chapter.content, /二百一十箱/, 'the chapter holds the text written again')
+  assert.ok(reviewed(R, 1), 'the review of the new text decides whether the chapter is done')
 })
 
 test('only the paragraphs that differ from the text before the fix are listed for the re-check', async () => {

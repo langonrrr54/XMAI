@@ -399,6 +399,8 @@ export function chapterUserPrompt(input: {
   beats: string[]
   contextBlocks: { label: string; content: string }[]
   previousTail?: string
+  /** 重写时带上：上一版正文被审校指出的问题，这一版必须避免 */
+  avoid?: string[]
 }): string {
   const blocks = input.contextBlocks
     .filter((b) => b.content?.trim())
@@ -409,6 +411,12 @@ export function chapterUserPrompt(input: {
     `【本章】第 ${input.chapterNo} 章 ${input.chapterTitle}`,
     input.outline ? `【本章任务】${input.outline}` : '',
     input.beats.length ? `【本章节拍】\n${input.beats.map((b, i) => `${i + 1}. ${b}`).join('\n')}` : '',
+    input.avoid?.length
+      ? [
+          '【上一版正文被审校指出的问题：这一版必须避免，动笔前先想清楚怎么绕开，写的时候逐条对照】',
+          ...input.avoid.map((item, i) => `${i + 1}. ${item}`)
+        ].join('\n')
+      : '',
     // 这个题材的写法和最容易犯的错，写每一章时都提醒一遍
     genreCraftText(input.book.genre || ''),
     blocks,

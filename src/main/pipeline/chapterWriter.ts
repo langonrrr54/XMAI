@@ -31,6 +31,8 @@ export interface WriteOptions {
   autoDeAi?: boolean
   /** 动笔之前先让细纲对照核心设定（默认开启；测试时可以关掉） */
   outlineCheck?: boolean
+  /** 重写这一章时带上：上一版被审校指出的问题，这一版必须避免 */
+  avoid?: string[]
   /** 结局章：强制收束主线与伏笔，不留新钩子 */
   finale?: boolean
 }
@@ -113,7 +115,8 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
     outline: goal,
     beats,
     contextBlocks: pack.blocks.map((b) => ({ label: b.label, content: b.content })),
-    previousTail: prev?.content ? prev.content.slice(-700) : ''
+    previousTail: prev?.content ? prev.content.slice(-700) : '',
+    avoid: opts.avoid
   })
 
   // 3) 生成正文
