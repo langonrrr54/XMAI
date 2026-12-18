@@ -187,6 +187,75 @@ test('no output limit is sent; a model that reports one gets its own limit and e
   assert.equal(stub.seen[6].body.reasoning_effort, undefined, "another slot's effort does not leak into the default request")
 })
 
+test('a model whose effort levels are not declared: the chosen common level is sent, and one the model refuses is dropped without failing', async (t) => {
+  const { loadSettings } = await setup(t)
+  assert.ok(loadSettings)
+  // A service that declares no levels for its model, refuses some of them with a 400 that says so,
+  // and refuses one particular prompt for a different reason
+  const seen = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      const body = JSON.parse(raw)
+      const effort = body.reasoning_effort
+      const prompt = body.messages?.[0]?.content || ''
+      seen.push({ effort, stream: !!body.stream })
+      const refused = effort === 'ultra' || effort === 'none'
+      if (prompt === 'bad' || refused) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: { message: prompt === 'bad' ? '内容不符合规定' : '此模型不支持该思考档位', type: 'invalid_request_error' } }))
+      }
+      if (!body.stream) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ choices: [{ message: { content: '好' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '好' } }] })}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise((r) => server.close(r)))
+  const C = await load('src/main/llm/client.ts')
+  const settings = {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'sk-test',
+    models: { default: 'mystery', planner: '', writer: '', summarizer: '', judge: '', embedding: '', image: '' },
+    temperature: 0.7,
+    concurrency: 1,
+    extraHeaders: '',
+    // The service says nothing about which levels this model has
+    modelAbilities: [{ id: 'mystery', maxOutputTokens: 0, efforts: [], defaultEffort: '' }]
+  }
+  const ask = [{ role: 'user', content: 'hi' }]
+
+  // A level chosen from the common ones is sent as chosen
+  assert.equal((await C.chat({ ...settings, reasoningEfforts: { default: 'low' } }, ask)).content, '好')
+  assert.deepEqual(seen, [{ effort: 'low', stream: false }], 'the chosen level is sent even though the service declares none')
+
+  // A level the model refuses: the request is sent again without a level and its reply is used
+  seen.length = 0
+  assert.equal((await C.chat({ ...settings, reasoningEfforts: { default: 'ultra' } }, ask)).content, '好')
+  assert.deepEqual(seen.map((s) => s.effort), ['ultra', undefined], 'the request is repeated without a level instead of failing')
+
+  // "Switch thinking off" is spelled two ways. This service refuses "none" but accepts the other spelling
+  seen.length = 0
+  assert.equal((await C.chat({ ...settings, reasoningEfforts: { default: 'none' } }, ask)).content, '好')
+  assert.deepEqual(seen.map((s) => s.effort), ['none', 'off'], 'the other spelling is tried next, and its reply is used')
+
+  // The same when the text is streamed
+  seen.length = 0
+  assert.equal((await C.chatStream({ ...settings, reasoningEfforts: { default: 'ultra' } }, ask)).content, '好')
+  assert.deepEqual(seen.map((s) => s.effort), ['ultra', undefined])
+
+  // A 400 for another reason is not mistaken for a level problem
+  seen.length = 0
+  await assert.rejects(C.chat({ ...settings, reasoningEfforts: { default: 'low' } }, [{ role: 'user', content: 'bad' }]), /HTTP 400/)
+  assert.deepEqual(seen.map((s) => s.effort), ['low'], 'that request is not repeated')
+})
+
 test('the fetched model list is stored on the provider and comes back on read', async (t) => {
   const { R } = await setup(t)
   const id = R.providerRepo.create({

@@ -110,6 +110,33 @@ function abilityKnown(ability: ModelAbilities | undefined): ability is ModelAbil
 }
 
 /**
+ * 模型服务不认发过去的思考档位时，退一步换一种写法。
+ *
+ * 有的模型能在档位之间调节，但模型列表里没有声明它有哪些档位；设置里这时给出的是常用档位（none、low、high……），
+ * 用户选了哪一个就照发。各家对档位的叫法不完全一样，遇到不认的：
+ * - "关闭思考"的写法各家不同（none 或 off）：换成另一个词再试一次
+ * - 还不行就不带档位，让模型用它自己的默认档。不为一个档位名让写作中断
+ *
+ * 返回 true 表示已经换了写法，调用方应该重发；false 表示没法再退，按原来的错误处理
+ */
+function downgradeEffort(body: Record<string, unknown>, errorText: string, tried: { alias: boolean; dropped: boolean }): boolean {
+  const effort = body.reasoning_effort
+  if (typeof effort !== 'string' || !effort) return false
+  // 只在错误确实和思考档位有关时才退：别的原因造成的 400（比如内容违规）不能被当成档位问题
+  if (!/档|reasoning|effort|think/i.test(errorText)) return false
+  if ((effort === 'none' || effort === 'off') && !tried.alias) {
+    body.reasoning_effort = effort === 'none' ? 'off' : 'none'
+    tried.alias = true
+    return true
+  }
+  if (tried.dropped) return false
+  delete body.reasoning_effort
+  tried.dropped = true
+  console.warn(`[llm] 模型不接受思考档位「${effort}」，改用模型自己的默认档`)
+  return true
+}
+
+/**
  * 这次请求该用哪一档思考强度。
  * 档位是按「模型用途格子」存的（reasoningEfforts 的 key 是 default / planner / writer / summarizer / judge），
  * 一格设了不影响别的格子。某个用途没有单独设（key 不存在）时：如果它用的就是默认模型
@@ -246,6 +273,7 @@ export async function chat(
   const retries = opts.retries ?? 3
   let lastErr: unknown
   let timedOut = false
+  const effortFallback = { alias: false, dropped: false }
   for (let attempt = 0; attempt < retries; attempt++) {
     const started = Date.now()
     const ctrl = new AbortController()
@@ -265,6 +293,8 @@ export async function chat(
       })
       if (!res.ok) {
         const text = await res.text().catch(() => '')
+        // 模型不认发过去的思考档位：换一种写法，或者不带档位重发（见 downgradeEffort）
+        if (res.status === 400 && downgradeEffort(body as Record<string, unknown>, text, effortFallback)) continue
         const retryable = res.status === 429 || res.status >= 500
         if (retryable && attempt < retries - 1) {
           await sleep(1200 * Math.pow(2, attempt))
@@ -385,6 +415,7 @@ export async function chatStream(
     if (effort && (abilityKnown(ability) ? ability.efforts.includes(effort) : true)) body.reasoning_effort = effort
   }
 
+  const effortFallback = { alias: false, dropped: false }
   for (let attempt = 0; attempt < retries; attempt++) {
     const ctrl = new AbortController()
     // 和非流式请求一样：重试时等待时间翻倍。写正文超时后重试要从头再写一遍，更不该因为同样的时限再失败一次
@@ -401,6 +432,8 @@ export async function chatStream(
       })
       if (!res.ok) {
         const text = await res.text().catch(() => '')
+        // 模型不认发过去的思考档位：换一种写法，或者不带档位重发（见 downgradeEffort）
+        if (res.status === 400 && downgradeEffort(body, text, effortFallback)) continue
         const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 240)
         const err = new LlmError(
           `模型请求失败 HTTP ${res.status}${snippet ? `：${snippet}` : ''}`,

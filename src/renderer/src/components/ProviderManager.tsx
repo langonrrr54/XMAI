@@ -86,6 +86,13 @@ function maskKey(k: string): string {
  * 模型输入 + 已拉取模型的下拉选择 + 这一个模型的思考强度（原生 select，避免 datalist 在 Electron 里不弹出）。
  * 思考强度每个模型各选各的：选好模型后，这里直接列这个模型自己报的档
  */
+/**
+ * 模型服务没有说明一个模型有哪些思考档位时，给出这些常用档位。
+ * 实测：有的模型能在档位之间调节，但模型列表里没有声明档位，只给"默认"会让人以为选不了。
+ * 模型不认其中某个档位时，发请求的那边会自动改用默认档（见 client.ts 的 downgradeEffort）
+ */
+const COMMON_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
 function ModelField({
   label,
   hint,
@@ -93,6 +100,7 @@ function ModelField({
   placeholder,
   models,
   efforts = [],
+  levelsDeclared = true,
   defaultEffort = '',
   effortValue = '',
   onEffortChange,
@@ -104,8 +112,10 @@ function ModelField({
   value: string
   placeholder?: string
   models: string[]
-  /** 这个模型的思考档（从模型服务读来）；空 = 不思考或还不知道。向量模型这类用不到的格子不传也行 */
+  /** 这个模型能选的思考档：模型服务声明的，或者它没声明时给出的常用档；空 = 这一格没有模型 */
   efforts?: string[]
+  /** 这些档是不是模型服务自己声明的。不是时在旁边说明一句 */
+  levelsDeclared?: boolean
   defaultEffort?: string
   effortValue?: string
   onEffortChange?: (v: string) => void
@@ -168,7 +178,10 @@ function ModelField({
               </button>
             ))}
             {unknownModel && (
-              <span className="text-[10px] leading-relaxed text-warn">模型不在已拉取的列表里，没有档位可选（从右侧下拉选一个模型，或重新拉取模型列表）</span>
+              <span className="text-[10px] leading-relaxed text-warn">这个模型不在已拉取的列表里，请确认模型名没有写错</span>
+            )}
+            {!unknownModel && !levelsDeclared && efforts.length > 0 && (
+              <span className="text-[10px] leading-relaxed text-fg/35">模型服务没有说明这个模型的档位，以下是常用档位；模型不认时会自动改用默认档</span>
             )}
           </div>
         )}
@@ -398,15 +411,22 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
   // 一格选了档，别的格子不会跟着变。某一格没单独选过、用的又是默认模型（比如写作模型留空）时，沿用「默认模型」那格选的档；
   // 在那一格点过「默认」就按它自己的来（存一个空字符串做标记）
   type EffortRole = 'default' | 'planner' | 'writer' | 'summarizer' | 'judge'
-  const effortsOf = (role: EffortRole, modelValue: string): { efforts: string[]; defaultEffort: string; value: string; unknownModel: boolean } => {
+  const effortsOf = (
+    role: EffortRole,
+    modelValue: string
+  ): { efforts: string[]; levelsDeclared: boolean; defaultEffort: string; value: string; unknownModel: boolean } => {
     const effModel = modelValue || form.models.default
     const a = abilities.find((x) => x.id === effModel)
     const map = (form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}
     const hasOwn = Object.prototype.hasOwnProperty.call(map, role)
     const inherit = !hasOwn && role !== 'default' && effModel === form.models.default ? map.default || '' : ''
-    // 拉取过模型列表、但这格填的模型不在里面：没有档位可选（比如旧模型名已经下线），给用户一个提示
+    // 拉取过模型列表、但这格填的模型不在里面（比如旧模型名已经下线），给用户一个提示
     const unknownModel = !!modelValue && abilities.length > 0 && !abilities.some((x) => x.id === modelValue)
-    return { efforts: a?.efforts || [], defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit, unknownModel }
+    // 模型服务声明了档位就用它声明的；没声明、或者还没拉取模型列表时，也给出常用档位，选了就照发。
+    // 填了模型就能选，不用先拉取列表
+    const declared = a?.efforts || []
+    const efforts = declared.length ? declared : effModel ? COMMON_EFFORTS : []
+    return { efforts, levelsDeclared: declared.length > 0, defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit, unknownModel }
   }
   const patchEffort = (role: EffortRole, v: string): void => {
     const cur = { ...((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}) }
@@ -418,9 +438,9 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
   const effortProps = (
     role: EffortRole,
     modelValue: string
-  ): { efforts: string[]; defaultEffort: string; effortValue: string; unknownModel: boolean; onEffortChange: (v: string) => void } => {
-    const { efforts, defaultEffort, value, unknownModel } = effortsOf(role, modelValue)
-    return { efforts, defaultEffort, effortValue: value, unknownModel, onEffortChange: (v) => patchEffort(role, v) }
+  ): { efforts: string[]; levelsDeclared: boolean; defaultEffort: string; effortValue: string; unknownModel: boolean; onEffortChange: (v: string) => void } => {
+    const { efforts, levelsDeclared, defaultEffort, value, unknownModel } = effortsOf(role, modelValue)
+    return { efforts, levelsDeclared, defaultEffort, effortValue: value, unknownModel, onEffortChange: (v) => patchEffort(role, v) }
   }
 
   return (
