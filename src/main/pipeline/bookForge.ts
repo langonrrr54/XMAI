@@ -1,9 +1,11 @@
 /**
  * 书籍铸造：一句话灵感 → 选题方案 → 设定库 → 分卷大纲 → 章节细纲
  */
-import type { Book, ConceptOption, ConceptRequest, Foreshadowing, OutlineNode } from '@shared/types'
+import type { BibleEntry, Book, ConceptOption, ConceptRequest, Foreshadowing, OutlineNode } from '@shared/types'
 import { chat, extractJson } from '../llm/client'
 import * as P from '../llm/prompts'
+import { linesWithStrayEnglish, placeRewrittenLines, strayEnglishWords } from '../llm/strayEnglish'
+import { knownPeople, nameCheckPrompt, planNameUnification, unifyNames } from '../llm/names'
 import { loadSettings } from '../settings'
 import { bibleRepo, bookRepo, chapterRepo, foreshadowRepo, outlineRepo, countWords } from '../db/repo'
 import { buildOutlineDigest } from '../memory/context'
@@ -80,6 +82,94 @@ interface RawBible {
   items?: { name: string; profile?: string }[]
   rules?: string[]
   foreshadowing?: { name: string; note?: string; kind?: string; plantAt?: number; resolveBy?: number }[]
+}
+
+/**
+ * 把一段文字（大纲、设定）里夹着的英文词换成中文。
+ *
+ * 实测生成大纲时，模型会在中文里夹一两个英文词（"秦烛摸着 newfound 的开脉契机"），写作模型容易把它原样抄进正文。
+ * 做法是只把夹了英文词的那几行交给模型改写，改完后放回原来的位置，其余文字一字不动。
+ * 改写的结果条数不对、或者改完还有英文词，就不采用，保留原来的文字。这一步出错也不影响开书
+ */
+export async function removeStrayEnglish(text: string, settings: ReturnType<typeof loadSettings>['model']): Promise<string> {
+  const lines = linesWithStrayEnglish(text)
+  if (!lines.length) return text
+  try {
+    const res = await chat(
+      settings,
+      [
+        { role: 'system', content: P.rewriteStrayEnglishSystem() },
+        { role: 'user', content: P.rewriteStrayEnglishUserPrompt(lines) }
+      ],
+      { purpose: 'planner', temperature: 0.2, json: true }
+    )
+    const data = extractJson<{ lines?: unknown }>(res.content)
+    const fixed = placeRewrittenLines(text, Array.isArray(data?.lines) ? (data.lines as string[]) : [])
+    if (fixed === null) {
+      console.warn('[forge] 英文词改写结果不能用，保留原文', lines.length)
+      return text
+    }
+    return fixed
+  } catch (err) {
+    console.warn('[forge] 英文词改写未完成，保留原文', err)
+    return text
+  }
+}
+
+/** 分卷大纲、细纲里写人物名字的字段（卷名、章名一般不带人名，不核对） */
+const NAME_FIELDS = ['goal', 'conflict', 'antagonist', 'climax', 'endState', 'payoff', 'cliffhanger', 'expectation', 'storyLines', 'hook', 'foreshadowPlant', 'foreshadowResolve']
+
+/** 去掉内容开头重复的栏目名："读者期待：读者到底…" → "读者到底…" */
+function stripLabel(label: string, value: string): string {
+  return String(value || '').replace(new RegExp(`^\\s*${label}\\s*[：:]\\s*`), '')
+}
+
+/**
+ * 把一批大纲条目里的人物叫法和设定库对齐。各条目的文字合成一段，只核对一次，
+ * 核对出来的替换再逐条用到各自的字段上
+ */
+async function unifyVolumeNames(items: Record<string, unknown>[], bible: BibleEntry[], settings: ReturnType<typeof loadSettings>['model']): Promise<void> {
+  const text = items.map((item, index) => NAME_FIELDS.map((key) => (typeof item[key] === 'string' && item[key] ? `【${index + 1}·${key}】${item[key]}` : '')).filter(Boolean).join('\n')).join('\n')
+  if (!text.trim()) return
+  const aligned = await alignOutlineNames(text, bible, settings)
+  if (aligned === text) return
+  // 核对后的文字和原来的行数、标记一一对应，按标记把文字放回各自的字段
+  const after = aligned.split('\n')
+  let at = 0
+  for (const item of items) {
+    for (const key of NAME_FIELDS) {
+      if (typeof item[key] !== 'string' || !item[key]) continue
+      const line = after[at++]
+      const prefix = `【${items.indexOf(item) + 1}·${key}】`
+      if (line && line.startsWith(prefix)) item[key] = line.slice(prefix.length)
+    }
+  }
+}
+
+/**
+ * 让大纲里的人物叫法和设定库一致（见 names.ts 的说明）。
+ * 模型指出"大纲里的哪个叫法其实是设定里的哪个人"之后，软件把大纲里的叫法统一成设定库里的名字。
+ * 这一步出错、或者模型没有给出可用的结论时，保留原来的大纲
+ */
+export async function alignOutlineNames(text: string, bible: BibleEntry[], settings: ReturnType<typeof loadSettings>['model']): Promise<string> {
+  if (!text.trim() || !knownPeople(bible).length) return text
+  try {
+    const res = await chat(
+      settings,
+      [
+        { role: 'system', content: '你是中文小说的责任编辑，负责核对人物名字是否前后一致。只输出 JSON，不要输出其它文字。' },
+        { role: 'user', content: nameCheckPrompt(text, bible) }
+      ],
+      { purpose: 'judge', temperature: 0.1, json: true }
+    )
+    const plan = planNameUnification(text, extractJson<unknown>(res.content), bible)
+    if (!plan.changed) return text
+    console.log(`[forge] 大纲里的人物叫法已统一：${plan.renames.map((r) => `${r.name}→${r.as}`).join('、')}`)
+    return unifyNames(text, plan)
+  } catch (err) {
+    console.warn('[forge] 核对大纲里的人名没有完成，保留原来的大纲', err)
+    return text
+  }
 }
 
 /**
@@ -229,6 +319,24 @@ export async function generateBible(bookId: string): Promise<number> {
       })
     }
   }
+  // 设定库里夹了英文词的，换成中文（见 removeStrayEnglish）。实测人物卡里出现过"互为 witness"
+  for (const entry of bibleRepo.list(bookId)) {
+    if (!strayEnglishWords(entry.content).length && !strayEnglishWords(entry.name).length) continue
+    const content = strayEnglishWords(entry.content).length ? await removeStrayEnglish(entry.content, settings) : entry.content
+    const name = strayEnglishWords(entry.name).length ? await removeStrayEnglish(entry.name, settings) : entry.name
+    if (content === entry.content && name === entry.name) continue
+    bibleRepo.upsert({
+      id: entry.id,
+      bookId,
+      kind: entry.kind,
+      name,
+      content,
+      state: entry.state,
+      importance: entry.importance,
+      locked: entry.locked,
+      lastChapterNo: entry.lastChapterNo
+    })
+  }
   bookRepo.touch(bookId)
   return bibleRepo.list(bookId).length
 }
@@ -288,6 +396,18 @@ export async function generateVolumeOutline(bookId: string): Promise<number> {
   const volumes = rawVolumes.filter((v) => v?.title)
   if (!volumes.length) throw new Error('未解析到分卷大纲')
 
+  // 分卷大纲里夹了英文词的，换成中文（见 removeStrayEnglish）。只处理夹了英文词的字段，其余照原样
+  for (const item of volumes as Record<string, unknown>[]) {
+    for (const key of ['title', 'goal', 'conflict', 'antagonist', 'climax', 'endState', 'payoff', 'cliffhanger', 'expectation', 'storyLines']) {
+      const value = item[key]
+      if (typeof value === 'string' && strayEnglishWords(value).length) item[key] = await removeStrayEnglish(value, settings)
+    }
+  }
+  // 大纲里的人物叫法和设定库对不上的，统一成设定库里的名字（见 alignOutlineNames）。
+  // 整份大纲合成一段核对一次，不要一个字段核对一次
+  await unifyVolumeNames(volumes as Record<string, unknown>[], bible, settings)
+
+
   const STAGES = ['起', '承', '转', '合']
   const perVolume = Math.max(20, Math.round(book.targetChapters / volumes.length))
   let cursor = 1
@@ -301,15 +421,16 @@ export async function generateVolumeOutline(bookId: string): Promise<number> {
       title: v.title,
       goal: [
         stage ? `阶段：${stage}` : '',
-        v.goal ? `目标：${v.goal}` : '',
-        v.conflict ? `核心矛盾：${v.conflict}` : '',
-        v.antagonist ? `主要对手：${v.antagonist}` : '',
-        v.climax ? `卷末高潮：${v.climax}` : '',
-        v.endState ? `卷末状态：${v.endState}` : '',
-        v.payoff ? `本卷爽点：${v.payoff}` : '',
-        v.cliffhanger ? `结尾危机：${v.cliffhanger}` : '',
-        v.expectation ? `读者期待：${v.expectation}` : '',
-        v.storyLines ? `故事线安排：${v.storyLines}` : '',
+        // 模型有时把栏目的名字也写进了内容里（"读者期待：读者到底…""读者期待：读者期待：…"），这里去掉重复的栏目名
+        v.goal ? `目标：${stripLabel('目标', v.goal)}` : '',
+        v.conflict ? `核心矛盾：${stripLabel('核心矛盾', v.conflict)}` : '',
+        v.antagonist ? `主要对手：${stripLabel('主要对手', v.antagonist)}` : '',
+        v.climax ? `卷末高潮：${stripLabel('卷末高潮', v.climax)}` : '',
+        v.endState ? `卷末状态：${stripLabel('卷末状态', v.endState)}` : '',
+        v.payoff ? `本卷爽点：${stripLabel('本卷爽点', v.payoff)}` : '',
+        v.cliffhanger ? `结尾危机：${stripLabel('结尾危机', v.cliffhanger)}` : '',
+        v.expectation ? `读者期待：${stripLabel('读者期待', v.expectation)}` : '',
+        v.storyLines ? `故事线安排：${stripLabel('故事线安排', v.storyLines)}` : '',
         `章节区间：${range.start}-${range.end}`
       ]
         .filter(Boolean)
@@ -506,11 +627,27 @@ export async function generateChapterOutlines(bookId: string, fromChapter: numbe
     list = buildFallbackOutline(book, fromChapter, count)
   }
 
+  // 细纲里夹了英文词的，换成中文；人物叫法和设定库对不上的，统一成设定库里的名字。
+  // 几章细纲合成一段，各核对一次（见 removeStrayEnglish、unifyVolumeNames）
+  for (const c of list) {
+    for (const key of ['title', 'goal', 'hook', 'foreshadowPlant', 'foreshadowResolve'] as const) {
+      const value = c[key]
+      if (typeof value === 'string' && strayEnglishWords(value).length) c[key] = await removeStrayEnglish(value, settings)
+    }
+    if (Array.isArray(c.beats)) {
+      for (let i = 0; i < c.beats.length; i++) {
+        if (typeof c.beats[i] === 'string' && strayEnglishWords(c.beats[i]).length) c.beats[i] = await removeStrayEnglish(c.beats[i], settings)
+      }
+    }
+  }
+  await unifyVolumeNames(list as unknown as Record<string, unknown>[], bibleRepo.list(bookId), settings)
+
   const saved: OutlineNode[] = []
-  list.forEach((c, idx) => {
+  for (const [idx, raw] of list.entries()) {
     // 序号以请求的起始章为准，避免模型自行从 1 编号导致覆盖旧细纲
     const no = fromChapter + idx
-    const beats = Array.isArray(c.beats) ? c.beats : []
+    const c = { ...raw, beats: Array.isArray(raw.beats) ? [...raw.beats] : [] }
+    const beats = c.beats
     const goal = [
       c.goal ? `本章目标：${c.goal}` : '',
       c.hook ? `结尾钩子：${c.hook}` : '',
@@ -529,7 +666,7 @@ export async function generateChapterOutlines(bookId: string, fromChapter: numbe
       status: 'pending'
     })
     saved.push({ id: '', bookId, level: 'chapter', seq: no, parentSeq: volumeNo, title: c.title, goal, beats, status: 'pending' })
-  })
+  }
   bookRepo.touch(bookId)
   return saved
 }

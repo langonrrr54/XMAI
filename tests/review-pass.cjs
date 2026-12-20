@@ -231,8 +231,11 @@ function startPolicyStub(mode, severity = 'low') {
       }
       // - rewrite: like progress, but the second problem is still there after the second fix, and only disappears
       //   once the chapter has been written again
+      // - stuck: one problem of the given severity is reported on every review until the chapter is written again
+      // - forever: the problem is reported on every review, even after the chapter has been written again
       let issues
-      if (mode === 'stuck') issues = [second]
+      if (mode === 'forever') issues = [second]
+      else if (mode === 'stuck') issues = state.rewrites > 0 ? [] : [second]
       else if (state.rewrites > 0) issues = []
       else if (state.exactFixes === 0) issues = [first, second]
       else if (state.paragraphFixes > 0 && mode !== 'rewrite') issues = []
@@ -258,11 +261,21 @@ function useParagraphs(R) {
   R.chapterRepo.upsert({ bookId: 'book', chapterNo: 1, title: '第一章', outline: '', content: sentences.join('\n\n'), status: 'drafted', summary: '第一段摘要' })
 }
 
-test('after an automatic fix, a low-severity problem that is still mentioned no longer keeps the chapter waiting', async (t) => {
+/** Writing the chapter again starts by making an outline for it, which needs a planner model the stand-in answers */
+async function usePlannerStub(t, stub) {
+  const { saveSettings } = await load('src/main/settings.ts')
+  saveSettings({
+    model: { baseUrl: stub.base, apiKey: 'test-key', models: { default: 'stub', judge: 'stub-judge', writer: 'stub-writer', planner: 'stub-planner', embedding: '' } },
+    writing: { autoReview: true, consistencyCheck: true, autoDeAi: false }
+  })
+}
+
+test('a low-severity problem that survives the fixes is not waved through: the chapter is fixed again and then written again', async (t) => {
   const stub = await startPolicyStub('stuck', 'low')
   t.after(() => new Promise((r) => stub.server.close(r)))
   const R = await setup(t, stub)
   useParagraphs(R)
+  await usePlannerStub(t, stub)
   const { writingRunner } = await load('src/main/pipeline/runner.ts')
   const logs = []
   writingRunner.on('event', (e) => {
@@ -271,24 +284,34 @@ test('after an automatic fix, a low-severity problem that is still mentioned no 
 
   await runPass()
 
-  assert.equal(stub.state.exactFixes, 1, 'one fix is attempted')
-  assert.equal(stub.state.paragraphFixes, 0, 'the fix solved nothing, so the chapter is not fixed a second time')
-  assert.equal(R.reviewIssueRepo.open('book', 1).length, 0, 'the leftover minor problem is recorded as handled')
-  assert.ok(reviewed(R, 1), 'the chapter counts as reviewed')
-  assert.ok(logs.some((m) => /只剩 1 个低等级的小问题/.test(m)), 'the log says what was done')
+  // Fix, re-check, fix again with another method, re-check: the problem is still there
+  assert.ok(stub.state.exactFixes >= 2, 'the chapter is fixed a second time')
+  assert.equal(stub.state.paragraphFixes, 1, 'the second fix falls back to rewriting the paragraph')
+  // A minor problem is still not accepted: the chapter is written again and told to avoid it
+  assert.equal(stub.state.rewrites, 1, 'the chapter is written again, once')
+  assert.match(stub.state.writePrompts[0], /称谓前后不一致/, 'the new version is told what to avoid')
+  assert.ok(reviewed(R, 1), 'the review of the new text was clean, so the chapter counts as reviewed')
+  assert.ok(!logs.some((m) => /按小问题处理/.test(m)), 'no problem is waved through as too small')
 })
 
-test('a medium or serious problem that is still there after the fix keeps the chapter waiting', async (t) => {
-  const stub = await startPolicyStub('stuck', 'medium')
+test('a problem that is still there after two fixes and a rewrite keeps the chapter waiting; it is not rewritten twice', async (t) => {
+  const stub = await startPolicyStub('forever', 'medium')
   t.after(() => new Promise((r) => stub.server.close(r)))
   const R = await setup(t, stub)
   useParagraphs(R)
+  await usePlannerStub(t, stub)
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  const logs = []
+  writingRunner.on('event', (e) => {
+    if (e.type === 'log') logs.push(e.message)
+  })
 
   await runPass()
 
-  assert.equal(stub.state.exactFixes, 1, 'a fix was attempted')
+  assert.equal(stub.state.rewrites, 1, 'the chapter is written again only once')
   assert.equal(R.reviewIssueRepo.open('book', 1).length, 1, 'the problem is still open')
   assert.equal(reviewed(R, 1), false, 'the chapter is NOT marked as reviewed')
+  assert.ok(logs.some((m) => /修改、重写之后仍然存在/.test(m)), 'the log says that it could not be resolved')
 })
 
 test('when the first fix solved part of the problems, the rest get a second fix that changes every place depending on them, then a final review', async (t) => {

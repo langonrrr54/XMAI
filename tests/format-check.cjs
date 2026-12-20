@@ -79,6 +79,9 @@ test('each formatting rule is found with the official name and a fix hint', asyn
   // a paragraph ending in a comma (the sentence was broken by a newline)
   const broken = find(withChapter('他推开门，\n\n看见院里站满了人。'), /停在一句话中间/)
   assert.ok(broken, 'a paragraph ending in a comma is found')
+  // Speech cut off by the next speaker ends with a comma and a closing quote. Seen in a real chapter:
+  // "掌门，律法白纸黑字，" followed by "面壁三月。"玄诚子笑着打断. That is deliberate, not a broken line
+  assert.equal(find(withChapter('“掌门，律法白纸黑字，”\n\n“面壁三月。”玄诚子笑着打断。'), /停在一句话中间/), undefined, 'interrupted speech is not reported as a broken line')
 
   // the chapter stops in the middle of a sentence
   const cut = find(withChapter('他把排期表按在桌上，起身去'), /最后一段停在/)

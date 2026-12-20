@@ -26,6 +26,11 @@ export type VoiceGender = 'female' | 'male'
 
 export type NarratorStatus = 'idle' | 'playing' | 'paused'
 
+/** 在线语音不依赖 Windows 中文语音。 */
+export function canStartNarration(hasChineseVoice: boolean, onlineSpeechActive: boolean): boolean {
+  return onlineSpeechActive || hasChineseVoice
+}
+
 export interface NarratorVoice {
   /** 系统里的语音名字，用它来指定用哪个声音 */
   name: string

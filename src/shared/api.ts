@@ -295,10 +295,14 @@ export interface XmApi {
   exporter: {
     book(bookId: string, format: 'txt' | 'epub', saveAs?: boolean): Promise<ExportResult | null>
   }
-  /** 书的封面图片。软件不生成封面（在番茄那边生成），只负责显示，以及把一张现成的图片用作封面 */
+  /** 作品封面读取、AI 生成与图片导入 */
   cover: {
     /** 这本书的封面图片；没有封面时返回 null */
     read(bookId: string): Promise<string | null>
+    /** 使用当前启用供应商的绘图模型生成一张候选封面 */
+    generate(bookId: string, brief?: string): Promise<{ token: string; dataUrl: string; model: string }>
+    /** 将候选封面设为作品封面 */
+    adopt(bookId: string, token: string): Promise<{ path: string; dataUrl: string }>
     /** 选一张现成的图片（例如在番茄生成的封面）用作这本书的封面。取消选择时返回 null */
     pick(bookId: string): Promise<{ path: string; dataUrl: string; warning?: string } | null>
   }

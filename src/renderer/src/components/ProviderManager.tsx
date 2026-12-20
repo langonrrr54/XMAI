@@ -16,6 +16,7 @@ import {
   Zap
 } from 'lucide-react'
 import type { AppSettings, ModelAbilities, ModelSettings, ProviderInput, ProviderProfile } from '@shared/types'
+import { COMMON_EFFORTS, effortsDeclared, recommendedEffort, type EffortRole } from '@shared/effort'
 import { Field, Modal, Spinner } from './ui'
 import { useApp } from '../store/useApp'
 import {
@@ -87,12 +88,9 @@ function maskKey(k: string): string {
  * 思考强度每个模型各选各的：选好模型后，这里直接列这个模型自己报的档
  */
 /**
- * 模型服务没有说明一个模型有哪些思考档位时，给出这些常用档位。
- * 实测：有的模型能在档位之间调节，但模型列表里没有声明档位，只给"默认"会让人以为选不了。
- * 模型不认其中某个档位时，发请求的那边会自动改用默认档（见 client.ts 的 downgradeEffort）
+ * 模型输入 + 已拉取模型的下拉选择 + 这一个模型的思考强度（原生 select，避免 datalist 在 Electron 里不弹出）。
+ * 思考强度每个模型各选各的：选好模型后，这里直接列这个模型自己报的档
  */
-const COMMON_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-
 function ModelField({
   label,
   hint,
@@ -101,6 +99,8 @@ function ModelField({
   models,
   efforts = [],
   levelsDeclared = true,
+  recommended = '',
+  cannotThink = false,
   defaultEffort = '',
   effortValue = '',
   onEffortChange,
@@ -116,6 +116,11 @@ function ModelField({
   efforts?: string[]
   /** 这些档是不是模型服务自己声明的。不是时在旁边说明一句 */
   levelsDeclared?: boolean
+  /** 软件为这个用途推荐的档位；空 = 这个模型不能调节思考 */
+  recommended?: string
+  /** 模型服务明确说这个模型不能思考 */
+  cannotThink?: boolean
+  /** 模型自己默认的档位（模型服务说明了才有） */
   defaultEffort?: string
   effortValue?: string
   onEffortChange?: (v: string) => void
@@ -161,9 +166,9 @@ function ModelField({
               type="button"
               className={chip(effortValue === '')}
               onClick={() => onEffortChange('')}
-              title="不指定思考档位，让模型用它自己的默认档"
+              title={recommended ? `用软件为这个用途推荐的档位：${recommended}` : '这个模型不能调节思考，推荐等于不指定档位'}
             >
-              默认
+              推荐
             </button>
             {efforts.map((e) => (
               <button
@@ -171,17 +176,22 @@ function ModelField({
                 type="button"
                 className={chip(effortValue === e)}
                 onClick={() => onEffortChange(e)}
-                title={defaultEffort === e ? `${e}（模型默认档）` : e}
+                title={defaultEffort === e ? `${e}（模型自己的默认档）` : e}
               >
                 {e}
                 {defaultEffort === e ? ' ★' : ''}
               </button>
             ))}
+            {!unknownModel && (efforts.length > 0 || cannotThink) && (
+              <span className="text-[10px] leading-relaxed text-fg/35">
+                {recommended ? `推荐 = ${recommended}` : '这个模型不能调节思考'}
+              </span>
+            )}
             {unknownModel && (
               <span className="text-[10px] leading-relaxed text-warn">这个模型不在已拉取的列表里，请确认模型名没有写错</span>
             )}
             {!unknownModel && !levelsDeclared && efforts.length > 0 && (
-              <span className="text-[10px] leading-relaxed text-fg/35">模型服务没有说明这个模型的档位，以下是常用档位；模型不认时会自动改用默认档</span>
+              <span className="text-[10px] leading-relaxed text-fg/35">模型服务没有说明这个模型的档位，以下是常用档位；模型不认某一档时，软件会自动不指定档位继续</span>
             )}
           </div>
         )}
@@ -409,38 +419,47 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
 
   // 思考档位按「模型的用途格子」各存各的（form.models.reasoningEfforts，key 是 default/planner/writer/summarizer/judge）。
   // 一格选了档，别的格子不会跟着变。某一格没单独选过、用的又是默认模型（比如写作模型留空）时，沿用「默认模型」那格选的档；
-  // 在那一格点过「默认」就按它自己的来（存一个空字符串做标记）
-  type EffortRole = 'default' | 'planner' | 'writer' | 'summarizer' | 'judge'
+  // 在那一格点过「推荐」就按它自己的来（存一个空字符串做标记）
   const effortsOf = (
     role: EffortRole,
     modelValue: string
-  ): { efforts: string[]; levelsDeclared: boolean; defaultEffort: string; value: string; unknownModel: boolean } => {
+  ): { efforts: string[]; levelsDeclared: boolean; recommended: string; cannotThink: boolean; defaultEffort: string; value: string; unknownModel: boolean } => {
     const effModel = modelValue || form.models.default
     const a = abilities.find((x) => x.id === effModel)
     const map = (form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}
     const hasOwn = Object.prototype.hasOwnProperty.call(map, role)
+    // 没单独选过的格子，只有在「默认模型」那格选了具体档位时才沿用那一格；那一格也是推荐时，本格用自己的推荐档
     const inherit = !hasOwn && role !== 'default' && effModel === form.models.default ? map.default || '' : ''
     // 拉取过模型列表、但这格填的模型不在里面（比如旧模型名已经下线），给用户一个提示
     const unknownModel = !!modelValue && abilities.length > 0 && !abilities.some((x) => x.id === modelValue)
     // 模型服务声明了档位就用它声明的；没声明、或者还没拉取模型列表时，也给出常用档位，选了就照发。
-    // 填了模型就能选，不用先拉取列表
-    const declared = a?.efforts || []
-    const efforts = declared.length ? declared : effModel ? COMMON_EFFORTS : []
-    return { efforts, levelsDeclared: declared.length > 0, defaultEffort: a?.defaultEffort || '', value: hasOwn ? map[role] || '' : inherit, unknownModel }
+    // 填了模型就能选，不用先拉取列表。模型服务明确说这个模型不能思考的，不列档位
+    const declared = effortsDeclared(a)
+    const cannotThink = !!effModel && a?.supportsReasoning === false
+    const efforts = declared ? a.efforts : cannotThink || !effModel ? [] : COMMON_EFFORTS
+    return {
+      efforts,
+      levelsDeclared: declared,
+      recommended: effModel ? recommendedEffort(role, a) : '',
+      cannotThink,
+      defaultEffort: a?.defaultEffort || '',
+      value: hasOwn ? map[role] || '' : inherit,
+      unknownModel
+    }
   }
   const patchEffort = (role: EffortRole, v: string): void => {
     const cur = { ...((form.models as ProviderInput['models'] & { reasoningEfforts?: Record<string, string> }).reasoningEfforts || {}) }
-    // 存空字符串表示"这一格明确选了默认"，和"没设过（跟随默认模型那格）"区分开
+    // 存空字符串表示"这一格明确选了推荐"，和"没设过（跟随默认模型那格）"区分开
     cur[role] = v
     patchForm({ models: { ...form.models, reasoningEfforts: cur } })
   }
-  // 直接铺给 ModelField 的思考档位属性：这个用途格子的档、默认档、当前选的档
+  // 直接铺给 ModelField 的思考档位属性：这个用途格子的档、推荐的档、当前选的档
   const effortProps = (
     role: EffortRole,
     modelValue: string
-  ): { efforts: string[]; levelsDeclared: boolean; defaultEffort: string; effortValue: string; unknownModel: boolean; onEffortChange: (v: string) => void } => {
-    const { efforts, levelsDeclared, defaultEffort, value, unknownModel } = effortsOf(role, modelValue)
-    return { efforts, levelsDeclared, defaultEffort, effortValue: value, unknownModel, onEffortChange: (v) => patchEffort(role, v) }
+  ): { efforts: string[]; levelsDeclared: boolean; recommended: string; cannotThink: boolean; defaultEffort: string; effortValue: string; unknownModel: boolean; onEffortChange: (v: string) => void } => {
+    const { efforts, levelsDeclared, recommended, cannotThink, defaultEffort, value, unknownModel } = effortsOf(role, modelValue)
+    return { efforts, levelsDeclared, recommended, cannotThink, defaultEffort, effortValue: value, unknownModel, onEffortChange: (v) => patchEffort(role, v) }
   }
 
   return (
@@ -776,6 +795,14 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
               models={models}
               onChange={(v) => patchModelRole('embedding', v)}
             />
+            <ModelField
+              label="绘图模型（可不填）"
+              hint="封面工作台用它生成封面。填你的模型服务提供的图片生成模型名；不填就不能用 AI 生成封面"
+              value={form.models.image}
+              placeholder="不用填，除非要用封面工作台生成封面"
+              models={models}
+              onChange={(v) => patchModelRole('image', v)}
+            />
             <div className="-mt-2 flex items-center gap-2">
               <button
                 className="btn-ghost btn-sm"
@@ -793,7 +820,7 @@ export default function ProviderManager({ onSettings }: { onSettings: (s: AppSet
           </div>
 
           <p className="text-[10.5px] leading-relaxed text-fg/30">
-            每个模型格子下面的「思考档位」小按钮各格各设、互不影响（某一格模型留空、走默认模型时，先沿用「默认模型」那格的档；在这一格点过「默认」就按它自己的来）。档位的名字和默认档由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型的默认档；「默认」= 不指定，让模型按它自己的默认档来。想得越深答得越稳，也越慢。
+            每个模型格子下面的「思考档位」小按钮各格各设、互不影响（某一格模型留空、走默认模型时，先沿用「默认模型」那格的档；在这一格点过「推荐」就按它自己的来）。档位的名字由模型服务自己报，不同模型不一样（比如 deepseek-v4.1-flash 是 low / high / max，deepseek-v4.1-flash-1214-max 是 light / high / extra_high），带 ★ 的是这个模型自己的默认档；「推荐」是用软件为这个用途挑的档位，旁边写着当前是哪一档（写正文推荐想得深一些；细纲、审校和摘要推荐想得浅一些，因为这几样要一次输出很多内容或者要读很多遍，想得越深越慢，也越容易被模型服务拒绝）。想得越深答得越稳，也越慢。
           </p>
 
           <div className="grid gap-3 md:grid-cols-2">

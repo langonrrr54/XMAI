@@ -236,21 +236,18 @@ body,
   height: 100%;
 }
 
-/*
- * 浅色系主题（浅色 / 樱粉 / 暖纸）里，把太淡的文字提一点：
- * 深色底上白色 20% 还能看清，浅底上深色 20% 几乎看不见。
- * 深色系主题保持原样。
- */
-html[data-scheme='light'] .text-fg\/15 { color: color-mix(in srgb, var(--color-fg) 42%, transparent); }
-html[data-scheme='light'] .text-fg\/20 { color: color-mix(in srgb, var(--color-fg) 46%, transparent); }
-html[data-scheme='light'] .text-fg\/25 { color: color-mix(in srgb, var(--color-fg) 52%, transparent); }
-html[data-scheme='light'] .text-fg\/30 { color: color-mix(in srgb, var(--color-fg) 56%, transparent); }
-html[data-scheme='light'] .text-fg\/35 { color: color-mix(in srgb, var(--color-fg) 59%, transparent); }
-html[data-scheme='light'] .text-fg\/40 { color: color-mix(in srgb, var(--color-fg) 63%, transparent); }
-html[data-scheme='light'] .text-fg\/45 { color: color-mix(in srgb, var(--color-fg) 67%, transparent); }
-html[data-scheme='light'] .text-fg\/50 { color: color-mix(in srgb, var(--color-fg) 71%, transparent); }
-html[data-scheme='light'] .text-fg\/55 { color: color-mix(in srgb, var(--color-fg) 74%, transparent); }
-html[data-scheme='light'] .placeholder\:text-fg\/25::placeholder { color: color-mix(in srgb, var(--color-fg) 48%, transparent); }
+/* 所有主题都会提升低透明度文字，避免装饰性灰字在背景变化后失去可读性。 */
+/* 所有主题统一抬高低透明度文字的可读性。装饰文字仍弱于正文，但不能因背景视频而消失。 */
+html .text-fg\/15 { color: color-mix(in srgb, var(--color-fg) 34%, transparent); }
+html .text-fg\/20 { color: color-mix(in srgb, var(--color-fg) 42%, transparent); }
+html .text-fg\/25 { color: color-mix(in srgb, var(--color-fg) 49%, transparent); }
+html .text-fg\/30 { color: color-mix(in srgb, var(--color-fg) 56%, transparent); }
+html .text-fg\/35 { color: color-mix(in srgb, var(--color-fg) 62%, transparent); }
+html .text-fg\/40 { color: color-mix(in srgb, var(--color-fg) 67%, transparent); }
+html .text-fg\/45 { color: color-mix(in srgb, var(--color-fg) 71%, transparent); }
+html .text-fg\/50 { color: color-mix(in srgb, var(--color-fg) 75%, transparent); }
+html .text-fg\/55 { color: color-mix(in srgb, var(--color-fg) 79%, transparent); }
+html .placeholder\:text-fg\/25::placeholder { color: color-mix(in srgb, var(--color-fg) 52%, transparent); }
 
 body {
   margin: 0;
@@ -289,13 +286,11 @@ body {
       var(--color-app);
   }
 
-  /* 主内容区：背景视频直接透出来（压一层很薄的主题底色，保持画面清晰、颜色鲜亮）。
-     文字靠页面顶部的渐隐遮罩（.page-scroll）和卡片 / 玻璃底（.glass、.panel、.panel-soft）保证看得清。
-     右上角叠一点主题色（换主题色这里跟着变） */
+  /* 主内容区以主题底色为主，背景视频只留下柔和色彩，避免文字压在高亮画面上。 */
   .app-content {
     background:
-      radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 13%, transparent), transparent 70%),
-      color-mix(in srgb, var(--color-app) 26%, transparent);
+      radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 8%, transparent), transparent 70%),
+      color-mix(in srgb, var(--color-app) 76%, transparent);
   }
 
   /* 滚动内容区顶上的渐隐遮罩：页面标题、说明、页签这一带（约前 200 像素）盖得深，往下完全透明。
@@ -442,11 +437,15 @@ body {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 14%, transparent);
 }
 
-/* 浅色主题下主内容区的玻璃底盖得多一点（浅底深字），深色主题盖得少一点 */
+/* 浅色主题使用更实的底色，保证浅色文字与卡片边界保持清晰。 */
 html[data-scheme='light'] .app-content {
   background:
-    radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 11%, transparent), transparent 70%),
-    color-mix(in srgb, var(--color-app) 46%, transparent);
+    radial-gradient(900px 620px at 88% -8%, color-mix(in srgb, var(--color-accent) 7%, transparent), transparent 70%),
+    color-mix(in srgb, var(--color-app) 90%, transparent);
+}
+
+.app-bg > video {
+  filter: brightness(0.68) saturate(0.78);
 }
 
 @keyframes shimmer {

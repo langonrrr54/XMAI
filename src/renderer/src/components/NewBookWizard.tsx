@@ -49,7 +49,8 @@ export default function NewBookWizard({
   const refreshBooks = useApp((s) => s.refreshBooks)
   const navigate = useApp((s) => s.navigate)
 
-  const genres = [AUTO, ...(isShort ? SHORT_GENRES : NOVEL_GENRES)]
+  const baseGenres = isShort ? SHORT_GENRES : NOVEL_GENRES
+  const genres = [AUTO, ...new Set([...baseGenres, ...(presetGenre && !baseGenres.includes(presetGenre) ? [presetGenre] : [])])]
   const styles = [AUTO, ...(isShort ? SHORT_STYLES : NOVEL_STYLES)]
 
   const lastMessage = useMemo(() => {

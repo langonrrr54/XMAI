@@ -3,6 +3,7 @@
  * 支持：流式输出、JSON 模式、失败重试、用量统计、Embedding、模型列表
  */
 import type { GenerationResult, ModelAbilities, ModelSettings } from '@shared/types'
+import { effortRoleOf, effortsDeclared, recommendedEffort } from '../../shared/effort'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -30,6 +31,40 @@ export class LlmError extends Error {
     this.status = status
     this.detail = detail
   }
+}
+
+/**
+ * 被限流时，模型服务说要等多久才能再发（毫秒）；没说时返回 0。
+ * 有的服务会在回复里写明恢复时间（例如"最早 19:16:02 恢复"），或者用 Retry-After 头给秒数
+ */
+function retryAfterMs(status: number, headers: Headers, text: string): number {
+  if (status !== 429) return 0
+  const header = Number(headers.get('retry-after'))
+  if (Number.isFinite(header) && header > 0) return header * 1000
+  // 回复正文里的恢复时间：时间戳（秒或毫秒）或"时:分:秒"
+  const stamp = /"reset_at"\s*:\s*(\d{10,13})/.exec(text)
+  if (stamp) {
+    const value = Number(stamp[1])
+    const at = value < 1e12 ? value * 1000 : value
+    return Math.max(0, at - Date.now())
+  }
+  const clock = /(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})/.exec(text)
+  if (clock) {
+    const at = new Date(Number(clock[1]), Number(clock[2]) - 1, Number(clock[3]), Number(clock[4]), Number(clock[5]), Number(clock[6])).getTime()
+    return Math.max(0, at - Date.now())
+  }
+  return 0
+}
+
+/**
+ * 出错后重试之前等多久（毫秒）。
+ * 平时等 1 秒多，之后每次加倍。被限流、而且模型服务说明了恢复时间的：等到恢复时间再多等 3 秒
+ *（最多等 10 分钟）。连续写几章容易碰到限流；按平时的节奏只等一两秒，几次重试都会撞在冷却期里，写作就中断了
+ */
+function pauseBeforeRetry(attempt: number, serviceSaysWaitMs: number): number {
+  const usual = 1200 * Math.pow(2, attempt)
+  if (serviceSaysWaitMs <= 0) return usual
+  return Math.min(10 * 60_000, serviceSaysWaitMs + 3000)
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -136,20 +171,43 @@ function downgradeEffort(body: Record<string, unknown>, errorText: string, tried
   return true
 }
 
+/** 这个模型上较轻的档位（出错重试时用）：模型说明了自己支持哪些档位时，取其中最轻的一档；否则用 low */
+function lighterEffort(ability: ModelAbilities | undefined): string {
+  if (effortsDeclared(ability)) return ['low', 'light', 'minimal'].find((level) => ability.efforts.includes(level)) || ''
+  return 'low'
+}
+
 /**
- * 这次请求该用哪一档思考强度。
+ * 请求因为模型服务出错（限流、服务端错误）或者超时而要重试时，把思考档位调轻一档。
+ *
+ * 一次输出很长的请求（设定库、细纲）在高档位下更容易被模型服务拒绝，或者拖到超时。
+ * 实测 glm-5.4 生成设定库：high 下报 502，low 下两分半完成。
+ * 每个请求最多调轻一次；之后的重试按原来的规则进行
+ */
+function lowerEffortForRetry(body: Record<string, unknown>, ability: ModelAbilities | undefined, tried: { lowered: boolean }): void {
+  const current = body.reasoning_effort
+  if (tried.lowered || typeof current !== 'string' || !current) return
+  const lighter = lighterEffort(ability)
+  if (!lighter || lighter === current) return
+  body.reasoning_effort = lighter
+  tried.lowered = true
+  console.warn(`[llm] 模型服务没有正常回应，重试时把思考档位从「${current}」调成「${lighter}」`)
+}
+
+/**
+ * 这一格在设置里选的思考档位。
  * 档位是按「模型用途格子」存的（reasoningEfforts 的 key 是 default / planner / writer / summarizer / judge），
- * 一格设了不影响别的格子。某个用途没有单独设（key 不存在）时：如果它用的就是默认模型
- * （比如写作模型留空，走默认模型），沿用「默认模型」那格设的档；否则不指定，让模型用它自己的默认档。
- * 值存空字符串表示这一格明确选了「默认」（不指定），不再沿用默认那格的档。
+ * 一格设了不影响别的格子。某个用途没有单独设过（key 不存在）时：如果它用的就是默认模型
+ * （比如写作模型留空，走默认模型），并且「默认模型」那格选了具体的档位，就沿用那一格的档位。
+ * 其它情况返回空字符串，表示用「推荐」：由 recommendedEffort 按这个用途给出软件推荐的档位
+ * （所以「默认模型」那格也是推荐时，每一格各用各的推荐档，比如写作 high、审校 low）
  */
 function resolveEffort(settings: ModelSettings, model: string, purpose?: keyof ModelSettings['models']): string {
   const map = settings.reasoningEfforts || {}
-  const role =
-    purpose === 'planner' || purpose === 'writer' || purpose === 'summarizer' || purpose === 'judge' ? purpose : 'default'
+  const role = effortRoleOf(purpose)
   if (Object.prototype.hasOwnProperty.call(map, role)) return map[role] || ''
   const defModel = settings.models?.default || ''
-  if (role !== 'default' && model === defModel) return map.default || ''
+  if (role !== 'default' && model === defModel && map.default) return map.default
   return ''
 }
 
@@ -231,8 +289,8 @@ export async function chat(
   const anthropic = settings.apiFormat === 'anthropic'
   // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
   const ability = (settings.modelAbilities || []).find((m) => m.id === model)
-  /** 这次的思考强度：按用途格子取（见 resolveEffort）；没设就不传这个参数，让模型用它自己的默认档 */
-  const effort = resolveEffort(settings, model, opts.purpose)
+  /** 这次的思考强度：这一格选了具体档位就按选的；选的是「推荐」，就用软件为这个用途推荐的档位 */
+  const effort = resolveEffort(settings, model, opts.purpose) || recommendedEffort(effortRoleOf(opts.purpose), ability)
   let url: string
   let reqHeaders: Record<string, string>
   let reqBody: Record<string, unknown>
@@ -273,7 +331,7 @@ export async function chat(
   const retries = opts.retries ?? 3
   let lastErr: unknown
   let timedOut = false
-  const effortFallback = { alias: false, dropped: false }
+  const effortFallback = { alias: false, dropped: false, lowered: false }
   for (let attempt = 0; attempt < retries; attempt++) {
     const started = Date.now()
     const ctrl = new AbortController()
@@ -297,7 +355,9 @@ export async function chat(
         if (res.status === 400 && downgradeEffort(body as Record<string, unknown>, text, effortFallback)) continue
         const retryable = res.status === 429 || res.status >= 500
         if (retryable && attempt < retries - 1) {
-          await sleep(1200 * Math.pow(2, attempt))
+          // 模型服务没有正常回应：重试前把思考档位调轻一档（见 lowerEffortForRetry）
+          lowerEffortForRetry(body as Record<string, unknown>, ability, effortFallback)
+          await sleep(pauseBeforeRetry(attempt, retryAfterMs(res.status, res.headers, text)))
           continue
         }
         const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 240)
@@ -345,6 +405,8 @@ export async function chat(
       if (err instanceof LlmError && err.status && err.status < 500 && err.status !== 429) throw err
       if (opts.signal?.aborted) throw new LlmError('已取消')
       if (attempt >= retries - 1) break
+      // 等到超时：重试前把思考档位调轻一档（见 lowerEffortForRetry）
+      if (timedOut) lowerEffortForRetry(body as Record<string, unknown>, ability, effortFallback)
       await sleep(1200 * Math.pow(2, attempt))
     } finally {
       clearTimeout(timer)
@@ -383,8 +445,8 @@ export async function chatStream(
 
   // 这个模型的能力（最大输出多少、支持哪些思考档），从拉取模型列表时存下的记录里找
   const ability = (settings.modelAbilities || []).find((m) => m.id === model)
-  /** 这次的思考强度：按用途格子取（见 resolveEffort）；没设就不传这个参数，让模型用它自己的默认档 */
-  const effort = resolveEffort(settings, model, opts.purpose)
+  /** 这次的思考强度：这一格选了具体档位就按选的；选的是「推荐」，就用软件为这个用途推荐的档位 */
+  const effort = resolveEffort(settings, model, opts.purpose) || recommendedEffort(effortRoleOf(opts.purpose), ability)
 
   let url: string
   let reqHeaders: Record<string, string>
@@ -415,7 +477,7 @@ export async function chatStream(
     if (effort && (abilityKnown(ability) ? ability.efforts.includes(effort) : true)) body.reasoning_effort = effort
   }
 
-  const effortFallback = { alias: false, dropped: false }
+  const effortFallback = { alias: false, dropped: false, lowered: false }
   for (let attempt = 0; attempt < retries; attempt++) {
     const ctrl = new AbortController()
     // 和非流式请求一样：重试时等待时间翻倍。写正文超时后重试要从头再写一遍，更不该因为同样的时限再失败一次
@@ -442,7 +504,9 @@ export async function chatStream(
         )
         if ((res.status === 429 || res.status >= 500) && attempt < retries - 1) {
           lastErr = err
-          await sleep(1200 * Math.pow(2, attempt))
+          // 模型服务没有正常回应：重试前把思考档位调轻一档（见 lowerEffortForRetry）
+          lowerEffortForRetry(body, ability, effortFallback)
+          await sleep(pauseBeforeRetry(attempt, retryAfterMs(res.status, res.headers, text)))
           continue
         }
         throw err
@@ -539,6 +603,8 @@ export async function chatStream(
         )
       }
       if (attempt >= retries - 1) break
+      // 等到超时：重试前把思考档位调轻一档（见 lowerEffortForRetry）
+      if (timedOut) lowerEffortForRetry(body as Record<string, unknown>, ability, effortFallback)
       await sleep(1200 * Math.pow(2, attempt))
     } finally {
       clearTimeout(timer)
@@ -590,7 +656,7 @@ export async function listModels(settings: ModelSettings): Promise<ModelAbilitie
     const efforts = (Array.isArray(rawEfforts) ? rawEfforts : [])
       .map((e) => (typeof e === 'string' ? e : String(e?.id || '')))
       .filter(Boolean)
-    out.push({ id, maxOutputTokens: Number(m.max_output_tokens) || 0, efforts: m.supports_reasoning === false ? [] : efforts, defaultEffort: m.reasoning?.default || '' })
+    out.push({ id, maxOutputTokens: Number(m.max_output_tokens) || 0, efforts: m.supports_reasoning === false ? [] : efforts, defaultEffort: m.reasoning?.default || '', supportsReasoning: m.supports_reasoning !== false })
   }
   return out.sort((a, b) => a.id.localeCompare(b.id))
 }

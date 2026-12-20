@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { AppSettings, AppTask, Book, PipelineEvent, PipelineStatus } from '@shared/types'
 
-export type View = 'library' | 'book' | 'editor' | 'publish' | 'settings' | 'genreHeat'
+export type View = 'library' | 'book' | 'editor' | 'publish' | 'settings' | 'genreHeat' | 'covers'
 
 export interface ToastMsg {
   id: number

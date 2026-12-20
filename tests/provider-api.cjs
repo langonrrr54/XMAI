@@ -152,10 +152,11 @@ test('no output limit is sent; a model that reports one gets its own limit and e
     concurrency: 1,
     extraHeaders: ''
   }
-  // 软件不限制模型输出：请求里不带输出上限，也没选思考强度时也不带思考档
+  // 软件不限制模型输出：请求里不带输出上限。思考档位没有单独选时，用软件为这个用途推荐的档位
+  //（这个模型的档位还不知道，按推荐顺序的第一档发；模型服务不认时软件会自动不指定档位，见下一个测试）
   await C.chat(base, [{ role: 'user', content: 'hi' }])
   assert.equal(stub.seen[0].body.max_tokens, undefined, 'no output limit is sent')
-  assert.equal(stub.seen[0].body.reasoning_effort, undefined, 'no effort is sent when none is chosen')
+  assert.equal(stub.seen[0].body.reasoning_effort, 'medium', "the recommended effort is sent when none is chosen")
   // 模型能力报了最大输出、也选了思考档位：请求带这个模型自己的上限和选的档
   // 思考档位是按「用途格子」存的（reasoningEfforts，key 是 default/planner/writer/summarizer/judge），各格互不影响
   const withAbility = {
@@ -179,12 +180,40 @@ test('no output limit is sent; a model that reports one gets its own limit and e
   assert.equal(stub.seen[3].body.reasoning_effort, 'high', "the writer slot's own effort is used")
   await C.chat(perRole, [{ role: 'user', content: 'hi' }], { purpose: 'judge' })
   assert.equal(stub.seen[4].body.reasoning_effort, 'low', "a slot without its own effort inherits the default slot's effort when it uses the default model")
-  // 在写作格子点过「默认」（存空字符串）：不再沿用默认那格的档，不传
+  // 在写作格子点过「推荐」（存空字符串）：不再沿用默认那格的档，用写作这个用途推荐的档（high）
   await C.chat({ ...perRole, reasoningEfforts: { default: 'low', writer: '' } }, [{ role: 'user', content: 'hi' }], { purpose: 'writer' })
-  assert.equal(stub.seen[5].body.reasoning_effort, undefined, 'an explicit default in one slot does not inherit')
-  // 给别的用途格子设的档，不影响默认这次请求
+  assert.equal(stub.seen[5].body.reasoning_effort, 'high', "an explicit recommended choice in one slot does not inherit the default slot's effort")
+  // 给别的用途格子设的档，不影响默认这次请求：默认格子没有单独选，用模型自己的默认档
   await C.chat({ ...withAbility, reasoningEfforts: { writer: 'low' } }, [{ role: 'user', content: 'hi' }])
-  assert.equal(stub.seen[6].body.reasoning_effort, undefined, "another slot's effort does not leak into the default request")
+  assert.equal(stub.seen[6].body.reasoning_effort, 'high', "another slot's effort does not leak into the default request")
+  // 哪一格都没选过：每一格各用各的推荐档，不因为用的是默认模型就都变成同一档
+  const untouched = { ...withAbility, reasoningEfforts: {} }
+  for (const [purpose, expected] of [['writer', 'high'], ['planner', 'low'], ['judge', 'low'], ['summarizer', 'low']]) {
+    await C.chat(untouched, [{ role: 'user', content: 'hi' }], { purpose })
+    assert.equal(stub.seen.at(-1).body.reasoning_effort, expected, `the ${purpose} slot gets its own recommended effort when nothing was chosen`)
+  }
+})
+
+test('the recommended effort depends on the purpose and on which levels the model offers', async () => {
+  const { recommendedEffort } = await load('src/shared/effort.ts')
+  const threeLevels = { id: 'm', maxOutputTokens: 0, efforts: ['low', 'high', 'max'] }
+  assert.equal(recommendedEffort('writer', threeLevels), 'high', 'writing thinks deep')
+  assert.equal(recommendedEffort('planner', threeLevels), 'low', 'planning outputs a lot at once and is refused at high levels, so it stays light')
+  assert.equal(recommendedEffort('judge', threeLevels), 'low', 'reviewing stays quick')
+  assert.equal(recommendedEffort('summarizer', threeLevels), 'low', 'summarising stays quick')
+  // A model whose levels are named differently: the nearest one it offers is used
+  const otherNames = { id: 'n', maxOutputTokens: 0, efforts: ['light', 'high', 'extra_high'] }
+  assert.equal(recommendedEffort('judge', otherNames), 'light', 'the lightest level is used for reviewing')
+  assert.equal(recommendedEffort('planner', otherNames), 'light', 'and for planning')
+  assert.equal(recommendedEffort('writer', otherNames), 'high', 'high is used for writing')
+  // The default slot: the level the model itself names as default, when it names one
+  assert.equal(recommendedEffort('default', { ...threeLevels, defaultEffort: 'max' }), 'max', "the model's own default level is used for the default slot")
+  assert.equal(recommendedEffort('default', threeLevels), 'high', 'otherwise the nearest one it offers')
+  // Levels not declared: the first choice of the list is sent, and the model service's answer decides
+  assert.equal(recommendedEffort('judge', undefined), 'low')
+  assert.equal(recommendedEffort('writer', { id: 'u', maxOutputTokens: 0, efforts: [] }), 'high')
+  // The service says this model cannot think at all: nothing is asked for
+  assert.equal(recommendedEffort('writer', { id: 'c', maxOutputTokens: 0, efforts: [], supportsReasoning: false }), '', 'nothing is recommended for a model that cannot think')
 })
 
 test('a model whose effort levels are not declared: the chosen common level is sent, and one the model refuses is dropped without failing', async (t) => {
@@ -254,6 +283,97 @@ test('a model whose effort levels are not declared: the chosen common level is s
   seen.length = 0
   await assert.rejects(C.chat({ ...settings, reasoningEfforts: { default: 'low' } }, [{ role: 'user', content: 'bad' }]), /HTTP 400/)
   assert.deepEqual(seen.map((s) => s.effort), ['low'], 'that request is not repeated')
+})
+
+test('when the service fails on a deep thinking level, the retry is made with a lighter level', async (t) => {
+  const { loadSettings } = await setup(t)
+  assert.ok(loadSettings)
+  // A service that refuses deep thinking with a server error (seen with a long request at "high") and answers at "low"
+  const seen = []
+  let failLow = false
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      const body = JSON.parse(raw)
+      seen.push(body.reasoning_effort)
+      if (body.reasoning_effort === 'high' || (failLow && body.reasoning_effort === 'low')) {
+        res.writeHead(502, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: { message: 'bad gateway' } }))
+      }
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '好' } }] })}\n\n`)
+        res.write('data: [DONE]\n\n')
+        return res.end()
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: '好' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise((r) => server.close(r)))
+  const C = await load('src/main/llm/client.ts')
+  const settings = {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'sk-test',
+    models: { default: 'gpt-a', planner: '', writer: '', summarizer: '', judge: '', embedding: '', image: '' },
+    temperature: 0.7,
+    concurrency: 1,
+    extraHeaders: '',
+    modelAbilities: [{ id: 'gpt-a', maxOutputTokens: 0, efforts: ['low', 'high', 'max'] }],
+    reasoningEfforts: { writer: 'high' }
+  }
+  const ask = [{ role: 'user', content: 'hi' }]
+
+  // Plain request: the second attempt is made at "low" and succeeds
+  assert.equal((await C.chat(settings, ask, { purpose: 'writer', retries: 3 })).content, '好')
+  assert.deepEqual(seen, ['high', 'low'], 'the retry is made with the lightest level the model offers')
+
+  // Streamed request: the same
+  seen.length = 0
+  assert.equal((await C.chatStream(settings, ask, { purpose: 'writer', retries: 3 })).content, '好')
+  assert.deepEqual(seen, ['high', 'low'])
+
+  // A request that already carries the lightest level is simply retried as it was
+  seen.length = 0
+  failLow = true
+  await assert.rejects(C.chat({ ...settings, reasoningEfforts: {} }, [{ role: 'user', content: 'hi' }], { purpose: 'judge', retries: 2 }), /HTTP 502/)
+  assert.deepEqual(seen, ['low', 'low'], 'a request already at the lightest level is retried unchanged')
+})
+
+test('when the service limits requests and says when it will recover, the retry waits for that moment', async (t) => {
+  const { loadSettings } = await setup(t)
+  assert.ok(loadSettings)
+  // A service that limits the first request and says "retry after 3 seconds" in the usual header
+  const seen = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => {
+      seen.push(Date.now())
+      if (seen.length === 1) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '3' })
+        return res.end(JSON.stringify({ error: { message: 'slow down' } }))
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: '好' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise((r) => server.close(r)))
+  const C = await load('src/main/llm/client.ts')
+  const settings = {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'sk-test',
+    models: { default: 'gpt-a', planner: '', writer: '', summarizer: '', judge: '', embedding: '', image: '' },
+    temperature: 0.7,
+    concurrency: 1,
+    extraHeaders: ''
+  }
+  assert.equal((await C.chat(settings, [{ role: 'user', content: 'hi' }])).content, '好')
+  assert.equal(seen.length, 2, 'the request was retried once')
+  assert.ok(seen[1] - seen[0] >= 2900, `the retry waited for the recovery time (waited ${seen[1] - seen[0]} ms)`)
 })
 
 test('the fetched model list is stored on the provider and comes back on read', async (t) => {

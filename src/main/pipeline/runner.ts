@@ -5,7 +5,7 @@
 import { EventEmitter } from 'node:events'
 import type { Chapter, ConsistencyIssue, EndingJudgement, PipelineEvent, PipelineStatus } from '@shared/types'
 import { cleanNovelText, writeChapter, rewriteChapter } from './chapterWriter'
-import { chapterRepo, bookRepo, memoryRepo, contentSignature, reviewIssueRepo } from '../db/repo'
+import { chapterRepo, bookRepo, memoryRepo, reviewIssueRepo } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
 import { reviewOneChapter } from '../memory/memoryService'
 import { persistNow } from '../db/database'
@@ -133,10 +133,9 @@ export class WritingRunner extends EventEmitter {
 
   /**
    * 收尾补审：写作过程中审校失败的章节（请求超时、限流、模型返回异常）在这里再审一遍。
-   * 审出需要修的问题时会先自动修稿，修完再复审一遍。
-   * 复审后上一轮修稿确实改好了一部分问题时，会换一种改法再修一次、再复审一遍（每章最多修两次）；
-   * 两次之后只剩低等级小问题的，不再挂着等人工处理（见函数末尾）。
-   * 中等、严重的问题改了两次还在的，把这一章重写一遍再补审一次（见 rewriteStuckChapters）；
+   * 审出需要修的问题时会先自动修稿，修完再复审一遍；复审还有问题的，换一种改法再修一次、再复审一遍（每章最多修两次）。
+   * 低等级的小问题同样要改，不放行。
+   * 两次修改之后还有问题的（任何等级），把这一章重写一遍再补审一次（见 rewriteStuckChapters）；
    * 重写后仍有问题的保持「待审校」。
    */
   private async retryPendingReviews(bookId: string): Promise<number> {
@@ -149,11 +148,10 @@ export class WritingRunner extends EventEmitter {
     this.emitEvent('log', `正在补审 ${count} 个未完成审校的章节…`)
     /** 这一轮里每章已经自动修过几次稿 */
     const fixRounds = new Map<string, number>()
-    /** 每章第一次修稿之前挂着的问题：下一次复审后用来判断那次修稿有没有真的改好一部分 */
-    const openBeforeFix = new Map<string, Set<string>>()
     /** 每一章上一次修稿之前的正文 */
     const textBeforeFix = new Map<string, string>()
-    // 最多三遍：第一遍审校并修稿；第二遍复审修过的章节，上一轮修稿有进展时再修一次；第三遍只复审，不再修
+    // 最多三遍：第一遍审校并修稿；第二遍复审修过的章节，还有问题的再修一次；第三遍只复审，不再修。
+    // 三遍之后还有问题的章节，在函数后半段重写一次
     for (let round = 0; round < 3; round++) {
       const pending = chapterRepo.pendingReview(bookId)
       let index = 0
@@ -172,29 +170,20 @@ export class WritingRunner extends EventEmitter {
         // 这一章上一次修稿之前的正文：修过之后再复审时，告诉审校只复核改过的地方
         const textBefore = chapter.content
         try {
-          const before = openBeforeFix.get(chapter.id)
           const result = await reviewOneChapter(book, chapter, (message) => this.emitEvent('log', message), {
             signal: ctrl.signal,
             changedFrom: textBeforeFix.get(chapter.id),
             // 已经修过两次：这一遍只复审，不再修
             allowFix: fixedCount < 2,
-            // 修过一次，而且那次修稿确实改好了一部分问题：换一种改法再修一次。
-            // 这次审校读完后才判断"有没有进展"，所以写成函数，由审校在读完正文之后调用
-            retryTried:
-              fixedCount === 1 && before
-                ? () => {
-                    const openNow = new Set(reviewIssueRepo.open(bookId, chapter.chapterNo).map((issue) => issue.id))
-                    return [...before].some((id) => !openNow.has(id))
-                  }
-                : undefined
+            // 修过一次之后复审还有问题：换一种改法再修一次（用户要求：问题不放行，继续修改到解决为止）。
+            // 复审只看上次的问题和改过的段落，所以这里剩下的都是上次没改好的，或者修改带出来的新问题
+            retryTried: fixedCount === 1 ? () => true : undefined
           })
           if (result === 'reviewed') {
             passed++
           } else if (result === 'fixed') {
             fixRounds.set(chapter.id, fixedCount + 1)
             textBeforeFix.set(chapter.id, textBefore)
-            // 刚做完第一次修稿：记住这次审校指出的问题，下一遍复审时看它们少了没有
-            if (fixedCount === 0) openBeforeFix.set(chapter.id, new Set(reviewIssueRepo.open(bookId, chapter.chapterNo).map((issue) => issue.id)))
           } else {
             this.emitEvent('log', `第 ${chapter.chapterNo} 章审校发现了问题，这次没能自动修好`)
           }
@@ -208,37 +197,21 @@ export class WritingRunner extends EventEmitter {
       if (this.paused || this.stopping) break
     }
     if (this.paused || this.stopping) return passed
-    // 自动修过之后还挂着的问题，只剩低等级的小毛病时，不再挂着等人工处理。
-    // 实测剩下的这类问题是"观察力的延迟略显刻意""排期单上的日期读起来像相对时间"这种改过一次仍会被提的小地方，
-    // 有的还是审校看错了。为它们留着"待审校"，等于每写几章就得人工处理一遍。
-    // 这里把它们记为已处理（记录还留着，可以重新打开），这一章算审校完成。
-    // 只放过自动改过之后仍被提出的问题：问题记下之后正文改过，或者这一章已经自动修过两次。
-    // 中等、严重的问题不在此列
-    for (const chapter of chapterRepo.pendingReview(bookId)) {
-      const open = reviewIssueRepo.open(bookId, chapter.chapterNo)
-      if (!open.length || open.some((issue) => issue.severity !== 'low')) continue
-      const sig = contentSignature(chapter.content)
-      const twice = (fixRounds.get(chapter.id) || 0) >= 2
-      if (!twice && open.some((issue) => issue.contentSig === sig)) continue
-      for (const issue of open) reviewIssueRepo.resolve(issue.id)
-      chapterRepo.markReviewed(chapter.id)
-      passed++
-      this.emitEvent('log', `第 ${chapter.chapterNo} 章自动改稿后只剩 ${open.length} 个低等级的小问题，已按小问题处理，这一章审校完成`)
-    }
-    // 自动修改了两次仍有中等或严重问题的章节：重写一遍，然后从头再走一遍补审
-    if (!this.paused && !this.stopping && (await this.rewriteStuckChapters(bookId, fixRounds))) {
+    // 三遍之后还有问题的章节：重写一遍（见 rewriteStuckChapters），然后从头再走一遍补审。
+    // 低等级的小问题也不放过（用户要求：要质量，剩下的问题继续修改到解决为止）
+    if (await this.rewriteStuckChapters(bookId, fixRounds)) {
       return passed + (await this.retryPendingReviews(bookId))
     }
     const stillPending = chapterRepo.pendingReview(bookId).length
     if (passed) this.emitEvent('log', `补审完成：${passed} 个章节已审校`)
     if (stillPending) {
-      this.emitEvent('log', `还有 ${stillPending} 个章节有中等或严重的问题没能自动修好，已保持"待审校"，可以在章节列表里打开修改`)
+      this.emitEvent('log', `还有 ${stillPending} 个章节的问题自动修改、重写之后仍然存在，已保持"待审校"，可以在章节列表里打开修改`)
     }
     return passed
   }
 
   /**
-   * 自动修改了两次、仍有中等或严重问题的章节，重写一遍。重写后这一章的这些问题如果还在，就不再重写。
+   * 自动修改过之后仍有问题的章节，重写一遍。重写后这一章的问题如果还在，就不再重写。
    *
    * 修稿只能改词句，改不动情节安排上的毛病（实测：火化日期在正文里有三处说法，改了两次还是对不上）。
    * 重写时把这些问题告诉写作模型，让新一版从一开始就不犯。每一章在一次写作里最多重写一次。
@@ -249,13 +222,13 @@ export class WritingRunner extends EventEmitter {
     for (const chapter of chapterRepo.pendingReview(bookId)) {
       if (this.paused || this.stopping) break
       const open = reviewIssueRepo.open(bookId, chapter.chapterNo)
-      // 只重写确实自动修改过两次、而且剩下的是中等或严重问题的章节
-      if ((fixRounds.get(chapter.id) || 0) < 2 || this.rewritten.has(chapter.id)) continue
-      if (!open.some((issue) => issue.severity !== 'low')) continue
+      // 只重写确实自动修改过、而且还有问题挂着的章节（任何等级都算）；重写过的不再重写
+      if ((fixRounds.get(chapter.id) || 0) < 1 || this.rewritten.has(chapter.id)) continue
+      if (!open.length) continue
       this.rewritten.add(chapter.id)
       this.emitEvent(
         'log',
-        `第 ${chapter.chapterNo} 章有 ${open.length} 个问题自动修改两次后仍然存在，正在重写这一章（重写时会避开这些问题）`
+        `第 ${chapter.chapterNo} 章有 ${open.length} 个问题自动修改后仍然存在，正在重写这一章（重写时会避开这些问题）`
       )
       this.status.phase = 'writing'
       this.status.message = `正在重写第 ${chapter.chapterNo} 章`

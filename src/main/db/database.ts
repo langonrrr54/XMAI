@@ -16,6 +16,7 @@ let raw: Database | null = null
 let dbFile = ''
 let persistTimer: NodeJS.Timeout | null = null
 let dirty = false
+let forcePersist = false
 
 function resolveWasm(): string {
   const candidates = [
@@ -93,6 +94,7 @@ export async function initDatabase(): Promise<string | undefined> {
 
   const opened = openBookDatabase(SQL, dbFile)
   raw = opened.db
+  forcePersist = !!opened.recoveredFrom
   try {
     raw.run('PRAGMA foreign_keys = ON;')
     raw.exec(SCHEMA_SQL)
@@ -107,6 +109,7 @@ export async function initDatabase(): Promise<string | undefined> {
     persistTimer = null
     raw.close()
     raw = null
+    forcePersist = false
     throw err
   }
   console.log('[db] ready at', dbFile)
@@ -372,6 +375,8 @@ export function markDirty(): void {
 
 export function persistNow(): boolean {
   if (!raw || !dbFile) return false
+  // 当前库没有未落盘变更时，不重写数据库文件，也不把它误记为一次新变更。
+  if (!dirty && !forcePersist && fs.existsSync(dbFile)) return true
   try {
     const data = Buffer.from(raw.export())
     raw.run('PRAGMA foreign_keys = ON;') // export 会重开连接并重置 PRAGMA
@@ -391,6 +396,7 @@ export function persistNow(): boolean {
     }
     dirty = false
     changedSinceBackup = true
+    forcePersist = false
     return true
   } catch (err) {
     console.error('[db] 持久化失败', err)
@@ -483,15 +489,19 @@ export function getDbFilePath(): string {
   return dbFile
 }
 
-export function closeDatabase(): void {
+export function closeDatabase(force = false): boolean {
+  if (!raw) return true
   if (persistTimer) {
     clearTimeout(persistTimer)
     persistTimer = null
   }
-  persistNow()
-  backupIfChanged()
+  const persisted = persistNow()
+  if (!persisted && !force) return false
+  if (persisted) backupIfChanged()
+  else console.error('[db] 用户选择退出，仍有未保存变更')
   raw?.close()
   raw = null
+  return persisted
 }
 
 /** 生成短 id */

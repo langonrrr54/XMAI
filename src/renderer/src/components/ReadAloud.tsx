@@ -6,6 +6,7 @@ import {
   Narrator,
   RATE_LABEL,
   RATE_STEPS,
+  canStartNarration,
   loadNarratorSettings,
   listNarratorVoices,
   saveNarratorSettings,
@@ -108,6 +109,7 @@ export function useReadAloud(input: {
   const narratorRef = useRef<Narrator | null>(null)
   if (!narratorRef.current) narratorRef.current = new Narrator(loadNarratorSettings())
   const narrator = narratorRef.current
+  const startRequestRef = useRef(0)
 
   const [status, setStatus] = useState<NarratorStatus>('idle')
   const [activeStart, setActiveStart] = useState(-1)
@@ -222,8 +224,12 @@ export function useReadAloud(input: {
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [narrator])
 
-  const run = (queue: SpokenSentence[], from: number, isSelection = false): void => {
-    if (!Narrator.hasChineseVoice()) {
+  const run = async (queue: SpokenSentence[], from: number, isSelection = false): Promise<void> => {
+    const requestId = ++startRequestRef.current
+    // 在线语音状态从主进程异步读取。先完成选择，再决定是否要求本机装有中文语音。
+    await applySpeechSource()
+    if (requestId !== startRequestRef.current) return
+    if (!canStartNarration(Narrator.hasChineseVoice(), onlineRef.current)) {
       setHasVoice(false)
       onErrorRef.current('这台电脑没有可用的中文语音。请在 Windows 的"设置 → 时间和语言 → 语音"里安装中文语音后再试。')
       return
@@ -303,28 +309,30 @@ export function useReadAloud(input: {
     previewing,
     refreshVoices,
     playingSelection,
-    playAll: () => run(spoken, 0),
+    playAll: () => { void run(spoken, 0) },
     // 朗读选中的片段：句子位置用它在原文中的位置，这样正文里仍然能高亮读到哪了
-    playSelection: (selected, offsetInText = 0) =>
-      run(
+    playSelection: (selected, offsetInText = 0) => {
+      void run(
         splitText(selected).sentences
           .filter((s) => s.text.trim())
           .map((s) => ({ ...s, start: s.start + offsetInText, end: s.end + offsetInText })),
         0,
         true
-      ),
+      )
+    },
     playFrom: (offset) => {
       const at = spoken.findIndex((s) => s.end > offset)
-      run(spoken, at === -1 ? spoken.length - 1 : at)
+      void run(spoken, at === -1 ? spoken.length - 1 : at)
     },
     toggle: () => {
       if (status === 'playing') narrator.pause()
       else if (status === 'paused') {
         narrator.resume()
         setStatus('playing')
-      } else run(spoken, 0)
+      } else void run(spoken, 0)
     },
     stop: () => {
+      startRequestRef.current++
       narrator.stop()
       setStatus('idle')
       setActiveStart(-1)
@@ -343,7 +351,7 @@ export function useReadAloud(input: {
     selectedText: selection.text,
     setSelection: (sel: string, offsetInText: number) => setSelectionState({ text: sel, offset: offsetInText }),
     playSelected: () => {
-      if (selection.text) run(splitSelection(selection.text, selection.offset), 0, true)
+      if (selection.text) void run(splitSelection(selection.text, selection.offset), 0, true)
     },
     online,
     onlineVoices,

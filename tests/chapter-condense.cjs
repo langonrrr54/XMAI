@@ -48,7 +48,7 @@ async function setup(t) {
   R.outlineRepo.upsertChapter({ bookId: 'bk', seq: 2, title: '二', goal: '第二章发生的事', beats: ['开场', '冲突'] })
   // Streamed requests write text: the first draft, or the condensed version when the app asks for one.
   // The plain requests that follow (summary, review) are answered with a server error so the app skips them.
-  const state = { draft: '', condensed: '', condensedAsks: 0 }
+  const state = { draft: '', condensed: '', condensedAsks: 0, condenseReplies: [] }
   const server = http.createServer((req, res) => {
     let raw = ''
     req.on('data', (c) => (raw += c))
@@ -61,8 +61,8 @@ async function setup(t) {
       const system = (body.messages || []).map((m) => m.content).join('\n')
       let text
       if (/压缩篇幅/.test(system)) {
+        text = state.condenseReplies.length ? state.condenseReplies[Math.min(state.condensedAsks, state.condenseReplies.length - 1)] : state.condensed
         state.condensedAsks++
-        text = state.condensed
       } else {
         text = state.draft
       }
@@ -101,9 +101,33 @@ test('a condensed text that is still out of range is not used', async (t) => {
   state.condensed = line.repeat(20) // far too short: would lose most of the chapter
   const phases = []
   const res = await writeChapter({ bookId: 'bk', chapterNo: 1, autoReview: false, consistencyCheck: false, autoDeAi: false, onPhase: (phase, message) => phases.push(`${phase}: ${message}`) })
-  assert.equal(state.condensedAsks, 1)
+  assert.equal(state.condensedAsks, 1, 'a condense that came out far too short is not tried a second time')
   assert.equal(count(res.chapter.content), count(state.draft), 'the original chapter is kept')
   assert.ok(phases.some((p) => p.startsWith('condense-failed:')), 'the failed condense is reported')
+})
+
+test('when the first condense is still too long, it is condensed again; the second version lands inside the range', async (t) => {
+  const { writeChapter, state } = await setup(t)
+  // As in a real run: about 3100 characters written, the first condense brings it down to about 2750, which is still over
+  state.draft = line.repeat(148)
+  state.condenseReplies = [line.repeat(131), line.repeat(110)]
+  const phases = []
+  const res = await writeChapter({ bookId: 'bk', chapterNo: 1, autoReview: false, consistencyCheck: false, autoDeAi: false, onPhase: (phase, message) => phases.push(`${phase}: ${message}`) })
+  assert.equal(state.condensedAsks, 2, 'a second condense is made')
+  assert.ok(count(res.chapter.content) <= 2500 * 1.1, 'the saved chapter is inside the range')
+  assert.ok(phases.some((p) => p.startsWith('condense:') && p.includes('再压一次')), 'the first condense not being enough is reported')
+})
+
+test('when both condenses stay too long but the text did get shorter, the shorter version is kept', async (t) => {
+  const { writeChapter, state } = await setup(t)
+  state.draft = line.repeat(148)
+  // 21 characters a line: 2898 after the first condense, 2793 after the second. Both are over the limit of 2750
+  state.condenseReplies = [line.repeat(138), line.repeat(133)]
+  const phases = []
+  const res = await writeChapter({ bookId: 'bk', chapterNo: 1, autoReview: false, consistencyCheck: false, autoDeAi: false, onPhase: (phase, message) => phases.push(`${phase}: ${message}`) })
+  assert.equal(state.condensedAsks, 2)
+  assert.equal(count(res.chapter.content), count(line.repeat(133)), 'the shortest condense is kept: still a little over, but much closer than the draft')
+  assert.ok(phases.some((p) => p.startsWith('condense:') && p.includes('仍略高于')), 'it is said that the result is still slightly over')
 })
 
 test('a chapter inside or only slightly over the range is not condensed', async (t) => {

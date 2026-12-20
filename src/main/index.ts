@@ -217,7 +217,43 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') app.quit()
   })
 
-  app.on('before-quit', () => {
-    closeDatabase()
+  let quitWithoutSaving = false
+  let quitPromptOpen = false
+  app.on('before-quit', (event) => {
+    if (quitWithoutSaving) {
+      closeDatabase(true)
+      return
+    }
+    if (closeDatabase()) return
+
+    // 数据库写盘失败时先阻止退出，让用户有机会修复磁盘空间/权限后重试保存。
+    event.preventDefault()
+    if (quitPromptOpen) return
+    quitPromptOpen = true
+    void (async () => {
+      try {
+        while (true) {
+          const { response } = await dialog.showMessageBox({
+            type: 'warning',
+            buttons: ['重试保存', '仍然退出'],
+            defaultId: 0,
+            cancelId: 0,
+            message: '书库尚有内容未能保存',
+            detail: '请检查数据目录是否可写、磁盘空间是否充足。可以重试保存，也可以选择仍然退出并放弃尚未落盘的修改。'
+          })
+          if (response === 1) {
+            quitWithoutSaving = true
+            app.quit()
+            return
+          }
+          if (closeDatabase()) {
+            app.quit()
+            return
+          }
+        }
+      } finally {
+        quitPromptOpen = false
+      }
+    })()
   })
 }

@@ -331,6 +331,14 @@ test('without a Chinese voice, reading reports the problem instead of staying si
   assert.equal(narrator.currentStatus, 'idle')
 })
 
+test('online speech remains available when Windows has no Chinese voice installed', async () => {
+  fakeSpeech()
+  const { canStartNarration } = await load()
+  assert.equal(canStartNarration(false, false), false)
+  assert.equal(canStartNarration(false, true), true)
+  assert.equal(canStartNarration(true, false), true)
+})
+
 test('a voice that no longer exists falls back to the default voice', async (t) => {
   const { state: speech } = fakeSpeech()
   const { Narrator } = await load()

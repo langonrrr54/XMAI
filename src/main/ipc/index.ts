@@ -16,6 +16,7 @@ import type {
   MemoryOverview,
   PipelineEvent
 } from '@shared/types'
+import { writingPercent } from '../../shared/progress'
 import {
   bibleRepo,
   bookRepo,
@@ -73,7 +74,7 @@ import {
   summarizeChapter
 } from '../memory/memoryService'
 import { exportBook } from '../exporter'
-import { importCover, readCoverAsDataUrl } from '../cover/coverImage'
+import { adoptGeneratedCover, generateAiCover, importCover, readCoverAsDataUrl } from '../cover/coverImage'
 import { activateProvider, createProvider, listProviders, removeProvider, updateProvider } from '../providers'
 import { fanqie } from '../publish/fanqie'
 import {
@@ -636,11 +637,25 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     return runTask(
       { kind: 'chapters', title: no ? `写第${no}章` : '写下一章', bookId: id, refId: id, total: 1 },
       async (task) => {
-        taskCenter.update(task.id, { phase: 'writing', message: '正在生成正文…' })
-        const res = await writingRunner.writeOne(id, no)
-        return {
-          result: res,
-          message: `第${res.chapter.chapterNo}章完成（${res.chapter.wordCount}字）`
+        const syncProgress = (): void => {
+          const status = writingRunner.getStatus()
+          if (!status.running || status.bookId !== id) return
+          taskCenter.update(task.id, {
+            progress: writingPercent(status, status.streamedChars || 0, status.wordsPerChapter || 2200),
+            phase: status.phase,
+            message: status.message || status.phase,
+            detail: `${status.done}/${status.total}`
+          })
+        }
+        writingRunner.on('event', syncProgress)
+        try {
+          const res = await writingRunner.writeOne(id, no)
+          return {
+            result: res,
+            message: `第${res.chapter.chapterNo}章完成（${res.chapter.wordCount}字）`
+          }
+        } finally {
+          writingRunner.off('event', syncProgress)
         }
       }
     )
@@ -1319,12 +1334,25 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     return exportBook(id, fmt, target)
   })
 
-  /* ---------------- cover ----------------
-   * 软件不再自己生成封面（封面在番茄那边生成）。这里只留下两件事：
-   * - read：读出一本书的封面图片，给书库和发布中心显示
-   * - pick：把一张现成的图片（例如在番茄生成的封面）用作这本书的封面
-   */
+  /* ---------------- cover ---------------- */
   handle('cover:read', (bookId) => readCoverAsDataUrl(String(bookId)))
+  handle('cover:generate', async (bookId, brief) => {
+    const id = String(bookId)
+    const book = bookRepo.get(id)
+    if (!book) throw new Error('书籍不存在')
+    taskCenter.clearFinished('cover', id)
+    const task = taskCenter.start({ kind: 'cover', title: `AI 生成封面：${book.title}`, bookId: id, refId: id })
+    taskCenter.update(task.id, { phase: 'generate', message: '正在调用绘图模型…' })
+    try {
+      const result = await generateAiCover(id, String(brief || ''))
+      taskCenter.done(task.id, undefined, '生成完成，可预览后采用')
+      return result
+    } catch (err) {
+      taskCenter.fail(task.id, (err as Error)?.message || String(err))
+      throw err
+    }
+  })
+  handle('cover:adopt', (bookId, token) => adoptGeneratedCover(String(bookId), String(token)))
   handle('cover:pick', async (bookId) => {
     const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
     const result = await dialog.showOpenDialog(win, {
@@ -1478,6 +1506,29 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
     return runTask(
       { kind: 'publish', title: '发布到番茄', bookId: bid, refId: cid },
       async (task) => {
+        let chapter = chapterRepo.get(cid)
+        const book = bookRepo.get(bid)
+        if (!chapter || !book || chapter.bookId !== bid) throw new Error('章节或作品不存在')
+        if (!chapter.content.trim()) throw new Error('章节正文为空，无法发布')
+
+        // 发布前自动补齐未完成的 AI 审校和修稿。通过后直接发布，不要求用户逐章手动打开检查。
+        // 若模型修过稿，必须再审一次确认新正文；最多三轮，避免对同一章无限改写。
+        for (let round = 0; !chapter.reviewDoneAt && round < 3; round++) {
+          taskCenter.update(task.id, {
+            phase: round === 0 ? 'quality-check' : 'quality-recheck',
+            message: round === 0 ? `发布前自动审校第 ${chapter.chapterNo} 章…` : `自动修稿后复审第 ${chapter.chapterNo} 章…`
+          })
+          const result = await reviewOneChapter(book, chapter, (message) => taskCenter.update(task.id, { message }))
+          chapter = chapterRepo.get(cid)
+          if (!chapter) throw new Error('审校过程中章节已不存在')
+          if (result === 'failed' && !chapter.reviewDoneAt) break
+        }
+        if (!chapter.reviewDoneAt) {
+          const open = reviewIssueRepo.open(bid, chapter.chapterNo)
+          const summary = open.slice(0, 3).map((issue) => issue.description).join('；')
+          throw new Error(`发布前自动审校未能确认第 ${chapter.chapterNo} 章通过，已暂停发布。${summary ? `待处理问题：${summary}` : '可以重试自动审校，或在编辑器中处理问题后再发布。'}`)
+        }
+
         taskCenter.update(task.id, { phase: 'publish', message: '正在提交到番茄后台…' })
         const res = await fanqie.publishChapter(bid, cid, m)
         return { result: res, message: res.message }

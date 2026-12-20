@@ -116,6 +116,8 @@ const api: XmApi = {
   },
   cover: {
     read: (bookId) => invoke('cover:read', bookId),
+    generate: (bookId, brief) => invoke('cover:generate', bookId, brief),
+    adopt: (bookId, token) => invoke('cover:adopt', bookId, token),
     pick: (bookId) => invoke('cover:pick', bookId)
   },
   update: {

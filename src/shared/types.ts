@@ -261,6 +261,8 @@ export interface ModelAbilities {
   efforts: string[]
   /** 这个模型默认的思考强度；没说时为空 */
   defaultEffort?: string
+  /** 模型服务明确说这个模型不能思考时为 false；没说时不确定，按能思考处理 */
+  supportsReasoning?: boolean
 }
 
 /** 一套已保存的供应商配置（可多套并存，切换即生效） */

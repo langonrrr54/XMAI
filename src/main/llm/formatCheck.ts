@@ -103,8 +103,10 @@ export function formatIssues(content: string): FormatFinding[] {
     )
   }
 
-  // 6. 乱分行：段尾是逗号、顿号、冒号、分号——一句话被换行拆开了
-  const broken = paragraphs.filter((p) => /[，,、：:；;]$/.test(p))
+  // 6. 乱分行：段尾是逗号、顿号、冒号、分号——一句话被换行拆开了。
+  // 人物的话说到一半被别人打断、这一段以引号结尾（"掌门，律法白纸黑字，"）是有意的写法，不算乱分行
+  const interruptedSpeech = /[，,、：:；;][”"」』]+[”"」』]*$/
+  const broken = paragraphs.filter((p) => /[，,、：:；;]$/.test(p) && !interruptedSpeech.test(p))
   if (broken.length) {
     add(
       `排版：有 ${broken.length} 段停在一句话中间（段尾是逗号、顿号、冒号或分号），句子被换行拆开了`,

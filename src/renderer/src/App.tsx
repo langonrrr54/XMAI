@@ -1,7 +1,7 @@
 import appIcon from './assets/app-icon.png'
 import bgVideo from './assets/bg-vup.mp4'
 import { useEffect, useState } from 'react'
-import { BookOpen, Copy, FileText, Flame, Library, Loader2, Minus, Pause, Settings, Square, UploadCloud, X } from 'lucide-react'
+import { BookOpen, Copy, FileText, Flame, Image as ImageIcon, Library, Loader2, Minus, Pause, Settings, Square, UploadCloud, X } from 'lucide-react'
 import { useApp, type View } from './store/useApp'
 import { Modal, Toasts } from './components/ui'
 import TaskBar from './components/TaskBar'
@@ -12,12 +12,14 @@ import ChapterEditor from './pages/ChapterEditor'
 import PublishPage from './pages/PublishPage'
 import SettingsPage from './pages/SettingsPage'
 import GenreHeatPage from './pages/GenreHeatPage'
+import CoverWorkbenchPage from './pages/CoverWorkbenchPage'
 import { writingPercent } from './lib/progress'
 import { applyThemeToDom } from './lib/theme'
 
 const NAV: { view: View; label: string; icon: typeof Library }[] = [
   { view: 'library', label: '书库', icon: Library },
   { view: 'book', label: '创作台', icon: BookOpen },
+  { view: 'covers', label: '封面工作台', icon: ImageIcon },
   { view: 'genreHeat', label: '题材热度', icon: Flame },
   { view: 'publish', label: '发布中心', icon: UploadCloud },
   { view: 'settings', label: '设置', icon: Settings }
@@ -294,6 +296,8 @@ export default function App(): React.ReactNode {
             <PublishPage />
           ) : view === 'genreHeat' ? (
             <GenreHeatPage />
+          ) : view === 'covers' ? (
+            <CoverWorkbenchPage />
           ) : (
             <SettingsPage />
           )}
