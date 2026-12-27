@@ -5,6 +5,16 @@ import type { BibleEntry, Book, ConceptOption, ConceptRequest, Foreshadowing, Ou
 import { chat, extractJson } from '../llm/client'
 import * as P from '../llm/prompts'
 import { linesWithStrayEnglish, placeRewrittenLines, strayEnglishWords } from '../llm/strayEnglish'
+import {
+  openingCheckSystem,
+  openingCheckUserPrompt,
+  openingFixSystem,
+  openingFixUserPrompt,
+  openingProblems,
+  openingScore,
+  parseOpeningVerdict,
+  usableRevisedOutlines
+} from '../llm/opening'
 import { knownPeople, nameCheckPrompt, planNameUnification, unifyNames } from '../llm/names'
 import { loadSettings } from '../settings'
 import { bibleRepo, bookRepo, chapterRepo, foreshadowRepo, outlineRepo, countWords } from '../db/repo'
@@ -169,6 +179,66 @@ export async function alignOutlineNames(text: string, bible: BibleEntry[], setti
   } catch (err) {
     console.warn('[forge] 核对大纲里的人名没有完成，保留原来的大纲', err)
     return text
+  }
+}
+
+/**
+ * 检查开头几章的细纲抓不抓人，不抓人就改写（见 opening.ts 的说明）。
+ *
+ * 流程：检查 → 两条要求都做到了，不改；没做到的，让模型按没做到的要求改写细纲，再检查一遍。最多改写两次。
+ * 只采用"比原来做到了更多要求"的版本；改写出来的细纲不能用、或者没有变好，就保留原来的细纲。
+ * 这一步出错也不影响开书。
+ * 返回要采用的细纲；返回 null 表示保留原来的
+ */
+export async function ensureStrongOpening<T extends { title?: unknown; goal?: string; beats?: string[]; hook?: string }>(
+  book: Book,
+  outlines: T[],
+  settings: ReturnType<typeof loadSettings>['model']
+): Promise<(T & { title: string })[] | null> {
+  const check = async (items: { title?: unknown; goal?: string; beats?: string[]; hook?: string }[]): Promise<ReturnType<typeof parseOpeningVerdict>> => {
+    const res = await chat(
+      settings,
+      [
+        { role: 'system', content: openingCheckSystem() },
+        { role: 'user', content: openingCheckUserPrompt(book, items.map((item) => ({ title: String(item.title || ''), goal: item.goal, beats: item.beats, hook: item.hook }))) }
+      ],
+      { purpose: 'judge', temperature: 0.1, json: true }
+    )
+    return parseOpeningVerdict(extractJson<unknown>(res.content))
+  }
+  try {
+    const first = await check(outlines)
+    // 没有结论时按"做到了"处理：不因为一次看不懂的回复就去改细纲
+    if (!first || openingScore(first) === 2) return null
+    console.log(`[forge] 开头几章的安排不够抓人，正在调整：${first.why || openingProblems(first).join('；')}`)
+    let best: (T & { title: string })[] | null = null
+    let bestScore = openingScore(first)
+    let verdict = first
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await chat(
+        settings,
+        [
+          { role: 'system', content: openingFixSystem() },
+          { role: 'user', content: openingFixUserPrompt(book, outlines.map((item) => ({ title: String(item.title || ''), goal: item.goal, beats: item.beats, hook: item.hook })), openingProblems(verdict)) }
+        ],
+        { purpose: 'planner', temperature: 0.6, json: true }
+      )
+      const revised = usableRevisedOutlines<T>(extractJson<unknown>(res.content), outlines.length)
+      if (!revised) break
+      const again = await check(revised)
+      if (!again) break
+      if (openingScore(again) > bestScore) {
+        best = revised
+        bestScore = openingScore(again)
+      }
+      if (bestScore === 2) break
+      verdict = again
+    }
+    if (best) console.log(`[forge] 开头几章的细纲已调整：两条开篇要求做到了 ${bestScore} 条`)
+    return best
+  } catch (err) {
+    console.warn('[forge] 开头几章的开篇检查没有完成，保留原来的细纲', err)
+    return null
   }
 }
 
@@ -626,6 +696,14 @@ export async function generateChapterOutlines(bookId: string, fromChapter: numbe
     console.warn('[forge] 使用兜底细纲', book.title, fromChapter)
     list = buildFallbackOutline(book, fromChapter, count)
   }
+
+  // 这次生成的内容包含前三章时，检查开头的安排抓不抓人（见 ensureStrongOpening）：金手指要早登场，主角要早有一次小胜利
+  const openingCount = Math.min(list.length, 4 - fromChapter)
+  if (openingCount > 0) {
+    const revised = await ensureStrongOpening(book, list.slice(0, openingCount), settings)
+    if (revised) list = [...revised, ...list.slice(openingCount)] as RawChapterOutlineItem[]
+  }
+
 
   // 细纲里夹了英文词的，换成中文；人物叫法和设定库对不上的，统一成设定库里的名字。
   // 几章细纲合成一段，各核对一次（见 removeStrayEnglish、unifyVolumeNames）
