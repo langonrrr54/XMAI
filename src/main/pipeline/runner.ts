@@ -4,8 +4,8 @@
  */
 import { EventEmitter } from 'node:events'
 import type { Chapter, ConsistencyIssue, EndingJudgement, PipelineEvent, PipelineStatus } from '@shared/types'
-import { cleanNovelText, writeChapter, rewriteChapter } from './chapterWriter'
-import { chapterRepo, bookRepo, memoryRepo, reviewIssueRepo } from '../db/repo'
+import { cleanNovelText, condenseToRange, countChars, isOverLong, writeChapter, rewriteChapter } from './chapterWriter'
+import { chapterRepo, bookRepo, memoryRepo, outlineRepo, reviewIssueRepo, contentSignature } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
 import { reviewOneChapter } from '../memory/memoryService'
 import { persistNow } from '../db/database'
@@ -150,12 +150,15 @@ export class WritingRunner extends EventEmitter {
     const fixRounds = new Map<string, number>()
     /** 每一章上一次修稿之前的正文 */
     const textBeforeFix = new Map<string, string>()
+    /** 压缩过却没有压下来的正文（按内容记）：不再对同一份正文反复尝试 */
+    const condensed = new Map<string, string>()
     // 最多三遍：第一遍审校并修稿；第二遍复审修过的章节，还有问题的再修一次；第三遍只复审，不再修。
     // 三遍之后还有问题的章节，在函数后半段重写一次
     for (let round = 0; round < 3; round++) {
       const pending = chapterRepo.pendingReview(bookId)
       let index = 0
-      for (const chapter of pending) {
+      // 压缩之后 chapter 会换成压好的那一版，所以用 let
+      for (let chapter of pending) {
         if (this.paused || this.stopping) break
         // 第二遍起只看修过稿的章节：第一遍没能修好的章节不再重复审
         if (round > 0 && !fixRounds.has(chapter.id)) continue
@@ -169,6 +172,42 @@ export class WritingRunner extends EventEmitter {
         const fixedCount = fixRounds.get(chapter.id) || 0
         // 这一章上一次修稿之前的正文：修过之后再复审时，告诉审校只复核改过的地方
         const textBefore = chapter.content
+        // 自动修改会让正文变长：修改多半是补一句解释，每改一轮都可能长一点，几轮下来就超出了字数要求
+        //（实测一章从 2694 字改到 3059 字）。每次复审之前先看篇幅：超过要求上限的先压回范围，再审压好的正文。
+        // 压缩改变了大半正文时，随后的复审会重新读整章
+        if (isOverLong(chapter.content, book) && condensed.get(chapter.id) !== contentSignature(chapter.content)) {
+          const lenBefore = countChars(chapter.content)
+          // 这一章的细纲（要写什么、分几步）也交给压缩模型，和写这一章时看到的一样
+          const plan = outlineRepo.chapters(bookId).find((o) => o.seq === chapter.chapterNo)
+          const squeezed = await condenseToRange(
+            book,
+            chapter.chapterNo,
+            plan?.goal || '',
+            plan?.beats || [],
+            chapter.content,
+            {
+              signal: ctrl.signal,
+              reason: `第 ${chapter.chapterNo} 章超过字数上限（${lenBefore} 字）`,
+              onPhase: (phase, message) => this.emitEvent('log', message)
+            }
+          )
+          if (squeezed && squeezed !== chapter.content) {
+            chapterRepo.upsert({
+              bookId,
+              chapterNo: chapter.chapterNo,
+              volumeNo: chapter.volumeNo,
+              title: chapter.title,
+              outline: chapter.outline,
+              content: squeezed,
+              status: chapter.status
+            })
+            chapter = chapterRepo.getByNo(bookId, chapter.chapterNo) || chapter
+            this.emitEvent('log', `第 ${chapter.chapterNo} 章自动修改后偏长，已从 ${lenBefore} 字压缩到 ${countChars(chapter.content)} 字`)
+          } else {
+            // 这份正文压不下来：不再对同一份正文反复尝试
+            condensed.set(chapter.id, contentSignature(chapter.content))
+          }
+        }
         try {
           const result = await reviewOneChapter(book, chapter, (message) => this.emitEvent('log', message), {
             signal: ctrl.signal,

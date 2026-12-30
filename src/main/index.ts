@@ -8,6 +8,9 @@ import { fanqie } from './publish/fanqie'
 import { applyWindowTheme, currentWindowBg } from './theme'
 import { loadSettings } from './settings'
 import { updater } from './updater'
+import { writingRunner } from './pipeline/runner'
+import { condenseToRange } from './pipeline/chapterWriter'
+import { decryptSecret } from './secrets'
 
 const isDev = !app.isPackaged
 let mainWindow: BrowserWindow | null = null
@@ -188,6 +191,8 @@ if (!app.requestSingleInstanceLock()) {
     // 开发自检：XM_MAIN_SCRIPT 指向一个主进程脚本时，启动后直接运行它，然后退出。
     // 用来在软件内部（能用已保存的模型配置）跑检查，不需要给界面加测试专用的接口
     if (process.env.XM_MAIN_SCRIPT && fs.existsSync(process.env.XM_MAIN_SCRIPT)) {
+      // 把写作流程和"压缩篇幅"交给脚本（脚本从接口里拿不到这两个内部函数，实测压缩时要用）
+      Object.assign(globalThis, { __xmWritingRunner: writingRunner, __xmCondenseToRange: condenseToRange, __xmDecryptSecret: decryptSecret })
       void (async () => {
         try {
           await import(pathToFileURL(path.resolve(process.env.XM_MAIN_SCRIPT!)).href)

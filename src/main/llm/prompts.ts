@@ -537,12 +537,16 @@ export function condenseChapterSystem(minWords: number, maxWords: number, harder
     '- 大纲安排的每一件事都要保留，结尾的钩子必须保住（可以精简说法，不能删掉或换成别的结尾）。',
     '- 删掉的是：重复的描写、与主线无关的闲笔、过多的环境和心理铺陈、意思重复的句子；啰嗦的说法改简洁。',
     '- 不要新增任何情节、对话、人物或设定，不要提前写后面章节的内容。',
+    // 实测：压缩时模型把"十一个签名全是同一个名字"改成了"七八个不同的名字"，把一条线索的意思改掉了
+    '- 压缩只是删减和缩短，不是改写。正文里的事实一个都不许变：人名、称呼、数量、金额、时间、地点、谁做了什么、线索是什么、人物的判断和结论，'
+      + '都要和原文保持一致（原文说"十一个签名都是郑安"，压缩后还必须是这个意思）。拿不准的句子宁可整段照抄，也不要换个说法。',
     '- 压缩后仍然要是完整、通顺的一章。直接输出压缩后的正文，不要解释。'
   ].join('\n')
 }
 
-export function condenseChapterUserPrompt(goal: string, beats: string[], content: string): string {
+export function condenseChapterUserPrompt(goal: string, beats: string[], content: string, rules = ''): string {
   return [
+    rules ? `【这本书的核心设定（压缩时不能和它冲突，也不能改动它）】\n${rules}` : '',
     goal ? `【本章任务】${goal}` : '',
     beats.length ? `【本章节拍】\n${beats.map((b, i) => `${i + 1}. ${b}`).join('\n')}` : '',
     `【需要压缩的正文】\n${content}`

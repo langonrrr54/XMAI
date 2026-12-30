@@ -1,12 +1,12 @@
 /**
  * 单章写作流水线：细纲 → 上下文编排 → 正文流式生成 → 记忆固化 → 审校 → 可选修稿 → 可选去 AI 味
  */
-import type { Book, Chapter, ConsistencyIssue } from '@shared/types'
-import { chatStream, LlmError } from '../llm/client'
+import type { Book, Chapter, ConsistencyIssue, ModelSettings } from '@shared/types'
+import { chat, chatStream, extractJson, LlmError } from '../llm/client'
 import * as P from '../llm/prompts'
 import { chapterWordRange } from '../llm/craftRules'
 import { loadSettings } from '../settings'
-import { bookRepo, chapterRepo, deaiRepo, foreshadowRepo, memoryRepo, outlineRepo } from '../db/repo'
+import { bibleRepo, bookRepo, chapterRepo, deaiRepo, foreshadowRepo, memoryRepo, outlineRepo } from '../db/repo'
 import { buildChapterContext } from '../memory/context'
 import {
   checkConsistency,
@@ -58,7 +58,22 @@ export function cleanNovelText(raw: string, chapterNo: number): string {
   text = lines.join('\n').trim()
   // 去掉结尾的"未完待续 / 本章完"
   text = text.replace(/\n*(本章完|未完待续|（本章完）|\(本章完\))\s*$/g, '').trim()
-  return text
+  return curlQuotes(text)
+}
+
+/**
+ * 成对的英文直引号换成中文引号。实测模型压缩一章时把全部对话都写成了英文直引号（104 个），
+ * 中文正文里读起来很扎眼。只换成对的：单个直引号可能是英寸、代码或模型的笔误，不动它
+ */
+function curlQuotes(text: string): string {
+  const straight = (text.match(/"/g) || []).length
+  if (!straight || straight % 2) return text
+  let open = true
+  return text.replace(/"/g, () => {
+    const mark = open ? '\u201c' : '\u201d'
+    open = !open
+    return mark
+  })
 }
 
 function pickChapterNo(bookId: string): number {
@@ -66,7 +81,269 @@ function pickChapterNo(bookId: string): number {
   return (last?.chapterNo || 0) + 1
 }
 
-export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
+/** 正文有多少个字（不算空白） */
+export function countChars(text: string): number {
+  return String(text || '').replace(/\s/g, '').length
+}
+
+/**
+ * 篇幅比要求的上限长多少以上才算偏长。
+ * 用户要求一章 2000~2500 字最合适。以前要超出上限一成五（将近 2900 字）才压缩，
+ * 结果写出来 2700 字上下的章都原样留着；现在超出上限半成（2625 字）就压缩
+ */
+const OVER_LONG = 1.05
+
+/** 这一章的正文是不是比要求的上限长 */
+export function isOverLong(content: string, book: Book): boolean {
+  return countChars(content) > chapterWordRange(book.wordsPerChapter).max * OVER_LONG
+}
+
+/** 正文里带单位的数量："两天""十一例""七十二小时"。压缩前后用来对照，少了的就是被删掉的信息 */
+function quantities(text: string): string[] {
+  // 两个字的单位要排在单字单位前面，否则"七十二小时"只会认出"七十二时"
+  const units = '小时|分钟|公里|公斤|厘米|个|天|日|年|月|点|分|秒|时|例|件|层|副|条|张|只|把|人|岁|块|元|万|斤|米|里|号|遍|成|倍'
+  const found = text.match(new RegExp(`[一二三四五六七八九十百千零两半\\d]+(?:${units})`, 'g')) || []
+  // "一次""一种""一点"是泛指的说法，删了也不丢信息，不算数量
+  const generic = /^[一二三四五六七八九十百零两\d]*(次|种|点|些)$/
+  return [...new Set(found.filter((q) => !generic.test(q)))]
+}
+
+/**
+ * 压缩之后原文里的数量有没有少。实测压缩时把"现场勘查加身份核实压了两天"整句删了：
+ * 数字本身不重要，重要的是"有人压了两天才送来"这条线索。少了的让模型补回去
+ */
+export function missingQuantities(before: string, after: string): string[] {
+  return quantities(before).filter((q) => !after.includes(q))
+}
+
+/**
+ * 补进去的这句话，和这一段里已有的内容是不是重复了。
+ * 实测补"现场勘查加身份核实压了两天"时，模型把原文整句搬了回来（"那个女的，……，昨晚才送来"），
+ * 而这一段里已经说过"昨晚送来那个女的"，读起来就是同一件事说了两遍。
+ * 做法：把这句话切成几个字的片段，和这一段原来的文字比，大半都已经在里面，就算重复
+ */
+export function repeatsExisting(added: string, paragraph: string): boolean {
+  const squeeze = (s: string): string => s.replace(/[\s，。、；：！？,.;:!?“”"‘’'（）()]/g, '')
+  const fresh = squeeze(added)
+  const have = squeeze(paragraph)
+  if (!fresh || !have) return false
+  // 三个字一组、每次往后挪一个字。压缩稿常常换了个说法（"昨晚才送来"写成"昨晚送来"），
+  // 所以一组里错一个字也算对上
+  const near = (piece: string): boolean => {
+    for (let i = 0; i + piece.length <= have.length; i++) {
+      let diff = 0
+      for (let k = 0; k < piece.length && diff < 2; k++) if (have[i + k] !== piece[k]) diff++
+      if (diff < 2) return true
+    }
+    return false
+  }
+  const pieces: string[] = []
+  for (let i = 0; i + 3 <= fresh.length; i++) pieces.push(fresh.slice(i, i + 3))
+  if (!pieces.length) return have.includes(fresh)
+  // 实测：整句照搬原文时约一半对得上，只补缺少的半句时不到三成，全新的内容约一成
+  return pieces.filter(near).length / pieces.length >= 0.4
+}
+
+/**
+ * 把压缩时删掉的数量补回正文。不让模型重写整章（实测它会顺手改写别的段落），而是让它只回答
+ * "哪一段需要补、补好之后这一段是什么样的"，由软件核对：去掉补进去的句子，这一段其余的文字必须
+ * 和原来一字不差，否则不采用；补进去的话不能和这一段已有的内容重复。句子放在段里的哪个位置由模型定
+ * （对话里的信息要放进引号里）。补不上就返回空字符串（保持压缩后的版本）
+ */
+async function restoreQuantities(
+  model: ModelSettings,
+  original: string,
+  condensed: string,
+  missing: string[],
+  signal?: AbortSignal
+): Promise<string> {
+  if (!missing.length) return ''
+  // 段落按压缩稿现在的样子编号，模型只需回答段号
+  const paragraphs = condensed.split(/\n\s*\n/).map((p) => p.trim())
+  const numbered = paragraphs.map((p, i) => `（第 ${i + 1} 段）${p}`).join('\n')
+  // 第一遍没补上的数量，带着"上一遍为什么没用"再问一遍
+  let todo = [...missing]
+  let note = ''
+  /** 每一段最终补成的样子 */
+  const changes = new Map<number, string>()
+  for (let attempt = 0; attempt < 2 && todo.length; attempt++) {
+    let answered: unknown[] | null = null
+    try {
+      const res = await chat(
+        model,
+        [
+          {
+            role: 'system',
+            content: [
+              '下面是同一章的原文和压缩稿。压缩稿删掉了原文里的几处数量信息（见清单），这些是有用的线索，不能丢。',
+              '请为清单上的每一个数量，从原文里找到含有它的那句话，把它放进压缩稿合适的那一段里，并给出补好之后的这一段。',
+              '- 只补这一段里还没有的那部分：这一段已经说过的内容（谁、什么时候、做了什么）不要再写一遍，只把带着数量的那半句补进去，并改成和前后文接得上的说法。',
+              '- 除了补进去的部分，这一段其余的文字必须和压缩稿一字不差：不改写、不删减、不调换顺序。',
+              '- 补进去的部分必须原样带着这个数量，用原文的说法，不要加入新的情节。',
+              '- 这句话原本是人物说的，就要放在这一段的引号里面；是叙述，就放在引号外面。',
+              note,
+              '- 直接输出 JSON，不要解释。'
+            ]
+              .filter(Boolean)
+              .join('\n')
+          },
+          {
+            role: 'user',
+            content: [
+              `【要补回来的数量】\n${todo.map((q) => `- ${q}`).join('\n')}`,
+              `【压缩稿（已按段编号）】\n${numbered}`,
+              `【原文】\n${original}`,
+              '输出格式：{"paragraphs":[{"quantity":"两天","no":3,"added":"补进去的那部分","paragraph":"补好之后的这一段"}]}'
+            ].join('\n\n')
+          }
+        ],
+        { purpose: 'judge', temperature: 0.1, json: true, signal }
+      )
+      const data = extractJson<{ paragraphs?: unknown }>(res.content)
+      answered = Array.isArray(data?.paragraphs) ? data.paragraphs : []
+    } catch (err) {
+      if (signal?.aborted) throw err
+      answered = []
+    }
+    const rejected: string[] = []
+    const next = new Map<number, string>()
+    for (const entry of answered) {
+      const e = (entry || {}) as { quantity?: unknown; no?: unknown; added?: unknown; paragraph?: unknown }
+      const quantity = typeof e.quantity === 'string' ? e.quantity.trim() : ''
+      const added = typeof e.added === 'string' ? e.added.trim() : ''
+      const paragraph = typeof e.paragraph === 'string' ? e.paragraph.trim() : ''
+      const no = Number(e.no)
+      // 段号要在范围内；补进去的话要带着这个数量，不能太长（借机加戏）；补好的段里要有这句话
+      if (!todo.includes(quantity) || !added.includes(quantity) || added.length > 120) {
+        if (todo.includes(quantity)) rejected.push(quantity)
+        continue
+      }
+      if (!Number.isInteger(no) || no < 1 || no > paragraphs.length) {
+        rejected.push(quantity)
+        continue
+      }
+      if (!paragraph.includes(added) || added.length >= paragraph.length) {
+        rejected.push(quantity)
+        continue
+      }
+      // 这一轮里同一段已经有别的数量补进去了：在这一轮补过的版本上继续核对
+      const before = next.get(no) || paragraphs[no - 1]
+      // 把这句话从补好的段里去掉，剩下的必须和原来的那一段一样（只差空白不算）
+      const rest = paragraph.replace(added, '').replace(/\s/g, '')
+      if (rest !== before.replace(/\s/g, '')) {
+        rejected.push(quantity)
+        continue
+      }
+      // 补进去的内容这一段里已经有了：不采用
+      if (repeatsExisting(added, before)) {
+        rejected.push(quantity)
+        continue
+      }
+      next.set(no, paragraph)
+    }
+    if (!next.size) {
+      note = ''
+      continue
+    }
+    for (const [no, paragraph] of next) changes.set(no, paragraph)
+    // 下一遍在补过的段落上继续
+    for (const [no, paragraph] of next) paragraphs[no - 1] = paragraph
+    todo = rejected
+    note = rejected.length
+      ? `- 上一次补这几处时没有采用：${rejected.join('、')}。原因：补进去的话和那一段已有的内容重复了，或者改动了别的文字。这一次只补带着数量的最短的半句话。`
+      : ''
+  }
+  if (!changes.size) return ''
+  const text = cleanNovelText(paragraphs.join('\n\n'), 0)
+  // 补完必须真的多了数量，而且不能借机把篇幅拉回原样
+  if (text && missingQuantities(original, text).length < missing.length && countChars(text) < countChars(original)) return text
+  return ''
+}
+
+/**
+ * 把偏长的一章压回字数范围：保留全部节拍和结尾钩子，只删重复和闲笔。
+ *
+ * 写完正文时用，自动修改之后也用。自动修改多半是补一句解释，每改一轮都可能变长，
+ * 实测一章从 2694 字改到 3059 字，所以改完之后要看一眼篇幅，超了再压一次
+ *
+ * 一次压不到位就再压一次（最多两次）。实测 glm-5.4 写的 3106 字，第一次压到 2760 字，还是超了。
+ * 两次都压不进范围、而篇幅确实变短了，就采用压得最短的那一版；完全没有变短就不采用。
+ * 返回压缩后的正文；没有可采用的压缩结果时返回空字符串
+ */
+export async function condenseToRange(
+  book: Book,
+  chapterNo: number,
+  goal: string,
+  beats: string[],
+  content: string,
+  opts: { finale?: boolean; signal?: AbortSignal; onPhase?: (phase: string, message: string) => void; reason?: string } = {}
+): Promise<string> {
+  const settings = loadSettings()
+  const range = chapterWordRange(book.wordsPerChapter)
+  const written = countChars(content)
+  // 和写作、审校看到的是同一批设定：硬设定、能力体系、世界观。实测压缩时没有带上设定，模型把一条线索改了意思
+  // （"十一个签名都是郑安"被改成"七八个不同的名字"），所以把设定交给它，并在指令里要求事实一字不改
+  const rules = bibleRepo
+    .list(book.id)
+    .filter((b) => b.locked || b.kind === 'rule' || b.kind === 'power' || b.kind === 'world')
+    .map((b) => `【${b.name}】${b.content}`)
+    .join('\n')
+    .slice(0, 6000)
+  opts.onPhase?.('condense', `${opts.reason || `正文偏长（${written} 字）`}，压缩中`)
+  let best = content
+  for (let round = 0; round < 2; round++) {
+    try {
+      const squeezed = await chatStream(
+        settings.model,
+        [
+          {
+            role: 'system',
+            content: `${P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale, chapterNo)}\n\n${P.condenseChapterSystem(range.min, range.max, round > 0)}`
+          },
+          { role: 'user', content: P.condenseChapterUserPrompt(goal, beats, best, rules) }
+        ],
+        {
+          purpose: 'writer',
+          temperature: settings.model.temperature,
+          // 压缩途中不把生成的文字当作这一章的正文：中断时保留的是原来写好的整章
+          signal: opts.signal
+        }
+      )
+      const text = cleanNovelText(squeezed.content, chapterNo)
+      const len = countChars(text)
+      if (text && len >= range.min * 0.95 && len <= range.max * 1.1) {
+        const missing = missingQuantities(content, text)
+        const restored = missing.length ? await restoreQuantities(settings.model, content, text, missing, opts.signal) : ''
+        if (restored) opts.onPhase?.('condense', `压缩稿少了 ${missing.length} 处数量信息（如 ${missing[0]}），已补回`)
+        opts.onPhase?.('condense', `已压缩到 ${len} 字`)
+        return restored || text
+      }
+      if (text && len < countChars(best) && len >= range.min * 0.95) {
+        // 压短了但还偏长：记下这一版，还有机会就再压一次
+        best = text
+        if (round < 1) opts.onPhase?.('condense', `第 ${round + 1} 次压缩到 ${len} 字，还是偏长，再压一次`)
+        continue
+      }
+      opts.onPhase?.('condense-failed', `第 ${round + 1} 次压缩后的篇幅不合适（${len} 字），没有采用`)
+      break
+    } catch (err) {
+      if (opts.signal?.aborted) throw err
+      opts.onPhase?.('condense-failed', `压缩未完成：${(err as Error).message}，保留原来的正文`)
+      break
+    }
+  }
+  if (best && best !== content) {
+    // 两次都没压进范围，但已经明显变短：采用最短的那一版，总比原来超得很多强
+    const missing = missingQuantities(content, best)
+    const restored = missing.length ? await restoreQuantities(settings.model, content, best, missing, opts.signal) : ''
+    if (restored) opts.onPhase?.('condense', `压缩稿少了 ${missing.length} 处数量信息（如 ${missing[0]}），已补回`)
+    opts.onPhase?.('condense', `两次压缩后为 ${countChars(restored || best)} 字，仍略高于 ${range.max} 字，已采用压缩后的版本`)
+    return restored || best
+  }
+  return ''
+}
+
+export async function writeChapter(opts: WriteOptions): Promise<WriteResult>{
   const settings = loadSettings()
   const book = bookRepo.get(opts.bookId)
   if (!book) throw new Error('书籍不存在')
@@ -175,56 +452,15 @@ export async function writeChapter(opts: WriteOptions): Promise<WriteResult> {
   if (content.length < target * 0.6) {
     opts.onPhase?.('short', `正文偏短：${content.length} 字（目标 ${target}）`)
   }
-  // 写超了也要管：一章 2000~2500 字最合适。实测同一套提示，有的章一口气写了三千五百多字（超了四成），
-  // 以前只管偏短、不管偏长。超过上限一成五以上时压缩：保留全部节拍和结尾钩子，只删重复和闲笔。
-  // 一次压不到位就再压一次（最多两次）。实测 glm-5.4 写的 3106 字，第一次压到 2760 字，还是超了。
-  // 两次都压不进范围，而篇幅确实变短了，就采用压得最接近范围的那一版；完全没有变短才保留原来的正文
-  const written = content.replace(/\s/g, '').length
-  if (written > range.max * 1.15) {
-    opts.onPhase?.('condense', `正文偏长（${written} 字，超过 ${range.max} 字），压缩中`)
-    let best = content
-    for (let round = 0; round < 2; round++) {
-      try {
-        const squeezed = await chatStream(
-          settings.model,
-          [
-            { role: 'system', content: `${P.writerSystem(book.styleProfile, book.wordsPerChapter, opts.finale, chapterNo)}\n\n${P.condenseChapterSystem(range.min, range.max, round > 0)}` },
-            { role: 'user', content: P.condenseChapterUserPrompt(goal, beats, best) }
-          ],
-          {
-            purpose: 'writer',
-            temperature: settings.model.temperature,
-            // 压缩途中不把生成的文字当作这一章的正文：中断时保留的是原来写好的整章
-            signal: opts.signal
-          }
-        )
-        const text = cleanNovelText(squeezed.content, chapterNo)
-        const len = text.replace(/\s/g, '').length
-        if (text && len >= range.min * 0.95 && len <= range.max * 1.1) {
-          content = text
-          opts.onPhase?.('condense', `已压缩到 ${len} 字`)
-          best = ''
-          break
-        }
-        if (text && len < best.replace(/\s/g, '').length && len >= range.min * 0.95) {
-          // 压短了但还偏长：记下这一版，还有机会就再压一次
-          best = text
-          if (round < 1) opts.onPhase?.('condense', `第 ${round + 1} 次压缩到 ${len} 字，还是偏长，再压一次`)
-          continue
-        }
-        opts.onPhase?.('condense-failed', `第 ${round + 1} 次压缩后的篇幅不合适（${len} 字），没有采用`)
-        break
-      } catch (err) {
-        if (opts.signal?.aborted) throw err
-        opts.onPhase?.('condense-failed', `压缩未完成：${(err as Error).message}，保留原来的正文`)
-        break
-      }
-    }
-    if (best && best !== content) {
-      // 两次都没压进范围，但已经明显变短：采用最短的那一版，总比原来超得很多强
-      content = best
-      opts.onPhase?.('condense', `两次压缩后为 ${best.replace(/\s/g, '').length} 字，仍略高于 ${range.max} 字，已采用压缩后的版本`)
-    }
+  // 写超了也要管：一章 2000~2500 字最合适，超过上限一截就压缩（见 condenseToRange）
+  if (isOverLong(content, book)) {
+    const squeezed = await condenseToRange(book, chapterNo, goal, beats, content, {
+      finale: opts.finale,
+      signal: opts.signal,
+      onPhase: opts.onPhase,
+      reason: `正文偏长（${countChars(content)} 字，超过 ${chapterWordRange(book.wordsPerChapter).max} 字）`
+    })
+    if (squeezed) content = squeezed
   }
 
   // 5) 落库

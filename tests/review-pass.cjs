@@ -184,9 +184,11 @@ test('the review instructions ask for times, durations and amounts to be worked 
  * - stuck: one problem of the given severity is reported on every review, whatever is done to the text
  * - progress: two problems until the first fix, only the second until the second fix (which has to be a paragraph
  *   rewrite), and nothing after that
+ * - clean: no problem is ever reported
  */
+const REWRITTEN = Array.from({ length: 40 }, (_, i) => `沈一舟又数了一遍箱子，这是第${i + 1}遍，一共二百一十箱。`).join('\n\n')
 function startPolicyStub(mode, severity = 'low') {
-  const state = { exactFixes: 0, paragraphFixes: 0, fullReviews: 0, rechecks: 0, lastRecheck: '', lastFixRequest: '', rewrites: 0, writePrompts: [] }
+  const state = { exactFixes: 0, paragraphFixes: 0, fullReviews: 0, rechecks: 0, lastRecheck: '', lastFixRequest: '', rewrites: 0, writePrompts: [], condenses: 0, reviewRequests: [] }
   const sse = (res, text) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const piece of text.match(/.{1,20}/gs) || []) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`)
@@ -206,9 +208,14 @@ function startPolicyStub(mode, severity = 'low') {
         const user = (body.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n')
         // The app asks for a continuation when the text comes out short: answer with nothing
         if (/紧接着往下写/.test(system)) return sse(res, '')
+        // Condensing a chapter that came out too long: answer with the shorter text below, which is inside the range
+        if (/压缩篇幅/.test(system)) {
+          state.condenses++
+          return sse(res, REWRITTEN)
+        }
         state.rewrites++
         state.writePrompts.push(user)
-        return sse(res, Array.from({ length: 40 }, (_, i) => `沈一舟又数了一遍箱子，这是第${i + 1}遍，一共二百一十箱。`).join('\n\n'))
+        return sse(res, REWRITTEN)
       }
       if (body.model === 'stub-planner') {
         // The chapter in this test was never planned; writing it again starts by making an outline for it
@@ -234,13 +241,15 @@ function startPolicyStub(mode, severity = 'low') {
       // - stuck: one problem of the given severity is reported on every review until the chapter is written again
       // - forever: the problem is reported on every review, even after the chapter has been written again
       let issues
-      if (mode === 'forever') issues = [second]
+      if (mode === 'clean') issues = []
+      else if (mode === 'forever') issues = [second]
       else if (mode === 'stuck') issues = state.rewrites > 0 ? [] : [second]
       else if (state.rewrites > 0) issues = []
       else if (state.exactFixes === 0) issues = [first, second]
       else if (state.paragraphFixes > 0 && mode !== 'rewrite') issues = []
       else issues = [second]
       if (/【待审章节正文】/.test(user)) {
+        state.reviewRequests.push(user)
         // A re-check after a fix says so in its request; a full review does not
         if (/修改之后的复核/.test(user)) {
           state.rechecks++
@@ -367,6 +376,31 @@ test('a chapter whose serious problems survive two automatic fixes is written ag
   const chapter = R.chapterRepo.getByNo('book', 1)
   assert.match(chapter.content, /二百一十箱/, 'the chapter holds the text written again')
   assert.ok(reviewed(R, 1), 'the review of the new text decides whether the chapter is done')
+})
+
+test('a chapter that grew past the length limit while it was being fixed is condensed before it is reviewed again', async (t) => {
+  const stub = await startPolicyStub('clean')
+  t.after(() => new Promise((r) => stub.server.close(r)))
+  const R = await setup(t, stub)
+  // While it was being fixed the chapter grew to about 1290 characters. The limit for this book is 1150 (plus 5%)
+  const grown = Array.from({ length: 50 }, (_, i) => `沈一舟数了数箱子，这是第${i + 1}次清点，一共一百二十箱。`).join('\n\n')
+  R.chapterRepo.upsert({ bookId: 'book', chapterNo: 1, title: '第一章', outline: '', content: grown, status: 'drafted', summary: '第一段摘要' })
+  const { writingRunner } = await load('src/main/pipeline/runner.ts')
+  const logs = []
+  writingRunner.on('event', (e) => {
+    if (e.type === 'log') logs.push(e.message)
+  })
+
+  await runPass()
+
+  const chars = (s) => s.replace(/\s/g, '').length
+  assert.equal(stub.state.condenses, 1, 'the long chapter is condensed once, before its review')
+  const chapter = R.chapterRepo.getByNo('book', 1)
+  assert.equal(chars(chapter.content), chars(REWRITTEN), 'the condensed text is saved')
+  assert.equal(chapter.summary, '第一段摘要', 'the rest of the chapter record is kept')
+  assert.match(stub.state.reviewRequests[0], /二百一十箱/, 'the review reads the condensed text')
+  assert.ok(logs.some((m) => /自动修改后偏长，已从 \d+ 字压缩到 \d+ 字/.test(m)), 'the log says the chapter was condensed\n' + logs.join('\n'))
+  assert.ok(reviewed(R, 1), 'the review of the condensed text decides whether the chapter is done')
 })
 
 test('only the paragraphs that differ from the text before the fix are listed for the re-check', async () => {
