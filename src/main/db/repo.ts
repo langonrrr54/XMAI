@@ -361,6 +361,26 @@ export const chapterRepo = {
   markReviewed(id: string): void {
     runRaw('UPDATE chapters SET review_done_at=? WHERE id=?', [now(), id])
   },
+  /**
+   * 审出了问题：撤掉"已审校"的标记，这一章重新算作待审校。
+   * 实测：批量收尾时重新审了第 22、23 章并发现了问题，但旧的"已审校"标记还留着，
+   * 章节页把它们显示成已审校，"待审校"的数量也因此少数了两章
+   */
+  unmarkReviewed(id: string): void {
+    runRaw('UPDATE chapters SET review_done_at=0 WHERE id=?', [id])
+  },
+  /**
+   * 核对"已审校"的标记：还有没解决问题的章节一律算待审校，撤掉它的标记。
+   * 旧版本的软件在重新审出问题后不撤标记，用户的书里有过带着问题却显示"已审校"的章节。
+   * 返回撤掉标记的章号
+   */
+  fixReviewedMarks(bookId: string): number[] {
+    const open = new Set(reviewIssueRepo.openOfBook(bookId).map((i) => i.chapterNo))
+    if (!open.size) return []
+    const wrong = this.list(bookId).filter((c) => open.has(c.chapterNo) && (c.reviewDoneAt || 0) > 0)
+    for (const c of wrong) this.unmarkReviewed(c.id)
+    return wrong.map((c) => c.chapterNo)
+  },
   /** 有正文但还没审成功过的章节（审校失败，或正文改过之后还没重审） */
   pendingReview(bookId: string): Chapter[] {
     return allRaw<ChapterRow>(

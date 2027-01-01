@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { backupIfDue, closeDatabase, initDatabase } from './db/database'
+import { bookRepo, chapterRepo } from './db/repo'
 import { registerIpc } from './ipc'
 import { fanqie } from './publish/fanqie'
 import { applyWindowTheme, currentWindowBg } from './theme'
@@ -187,6 +188,30 @@ if (!app.requestSingleInstanceLock()) {
       }
     })()
     setInterval(backupIfDue, 30 * 60 * 1000)
+    // 启动时核对一遍"已审校"的标记：还有没解决问题的章节一律算待审校（旧版本会留下标错的标记）
+    // 并给记忆是空的章节补上记忆（旧版本在模型没答上来时存过空的摘要）
+    try {
+      for (const book of bookRepo.list()) {
+        const fixed = chapterRepo.fixReviewedMarks(book.id)
+        if (fixed.length) console.log(`[review] 《${book.title}》有未解决的问题，已改回待审校：第 ${fixed.join('、')} 章`)
+      }
+    } catch (err) {
+      console.warn('[review] 启动时核对待审校标记失败', err)
+    }
+    // 启动 15 秒后在后台补上空着的记忆（不耽误软件打开）。正在写的那一章不碰：写完时它自己会写入记忆
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const { fillMissingSummaries } = await import('./memory/memoryService')
+          for (const book of bookRepo.list()) {
+            const filled = await fillMissingSummaries(book, { isWriting: (no) => writingRunner.isWritingChapter(book.id, no) })
+            if (filled.length) console.log(`[memory] 《${book.title}》已补上记忆：第 ${filled.join('、')} 章`)
+          }
+        } catch (err) {
+          console.warn('[memory] 启动时补写记忆没有完成', err)
+        }
+      })()
+    }, 15000)
     registerIpc()
     // 开发自检：XM_MAIN_SCRIPT 指向一个主进程脚本时，启动后直接运行它，然后退出。
     // 用来在软件内部（能用已保存的模型配置）跑检查，不需要给界面加测试专用的接口

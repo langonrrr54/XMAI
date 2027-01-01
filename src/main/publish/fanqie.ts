@@ -260,37 +260,45 @@ class FanqieService {
     if (!chapter.content.trim()) throw new Error('章节正文为空，无法发布')
 
     const payload = { title: chapter.title, chapterNo: chapter.chapterNo, wordCount: chapter.wordCount, mode }
-    const jobId = publishRepo.create(bookId, chapterId, payload)
+    // 同一章上一次的发布还没处理完（待人工）时，更新那一条，不再新增一条。
+    // 实测：同一章点了五次发布，记录里就堆了五条"待人工"，看起来像出了五次故障
+    const earlier = publishRepo.list(bookId).find((j) => j.chapterId === chapterId && (j.status === 'need_manual' || j.status === 'running'))
+    const jobId = earlier ? earlier.id : publishRepo.create(bookId, chapterId, payload)
     publishRepo.update(jobId, 'running', null)
 
     try {
       if (mode === 'manual') {
         clipboard.writeText(`第${chapter.chapterNo}章 ${chapter.title}\n\n${chapter.content}`)
         await this.open(true)
-        publishRepo.update(jobId, 'need_manual', { copied: true }, '已复制到剪贴板，请在页面中粘贴发布')
+        publishRepo.update(jobId, 'need_manual', { copied: true }, '等你发布：正文已复制，在内置浏览器的番茄页面里粘贴，然后点发布')
         return { job: this.job(jobId), message: '正文已复制，浏览器已打开，请人工确认发布' }
       }
 
       if (mode === 'dom') {
         const r = await this.fillEditor(chapter.title, chapter.content)
         if (!r.editorFound) {
-          publishRepo.update(jobId, 'need_manual', r, '未找到正文编辑器，请手动定位到章节编辑页后重试')
+          publishRepo.update(jobId, 'need_manual', r, '需要你操作：内置浏览器不在番茄的「新建章节」页面。打开那一页后再点一次发布')
           return { job: this.job(jobId), message: '未找到编辑器：请先在内置浏览器中进入"新建章节"页面' }
         }
         if (loadSettings().fanqie.autoPublish) {
           await sleep(loadSettings().fanqie.publishDelayMs)
           const clicked = await this.clickByText(['发布', '提交', '确定发布'])
-          publishRepo.update(jobId, clicked ? 'success' : 'need_manual', { ...r, clicked }, clicked ? '' : '已填入内容但未找到发布按钮')
+          publishRepo.update(
+            jobId,
+            clicked ? 'success' : 'need_manual',
+            { ...r, clicked },
+            clicked ? '' : '等你发布：标题和正文已填好，但没有找到「发布」按钮，请在页面里手动点一下'
+          )
           return { job: this.job(jobId), message: clicked ? `已填入并点击「${clicked}」` : '已填入内容，请手动点击发布' }
         }
-        publishRepo.update(jobId, 'need_manual', r, '')
+        publishRepo.update(jobId, 'need_manual', r, '等你发布：标题和正文已填好，请在页面里点「发布」')
         return { job: this.job(jobId), message: '已填入标题与正文，请人工点击发布' }
       }
 
       // api 回放
       const templates = captureRepo.list().filter((t) => t.role !== 'unknown' && t.role !== 'query')
       if (!templates.length) {
-        publishRepo.update(jobId, 'need_manual', null, '没有可用的接口模板')
+        publishRepo.update(jobId, 'need_manual', null, '需要你操作：还没有录制发布的接口。先在内置浏览器里手动发布一章并保存接口模板，或者改用另外两种发布方式')
         return { job: this.job(jobId), message: '尚未录制发布接口：请在内置浏览器手动发布一章并保存接口模板' }
       }
       const order: CapturedRequest['role'][] = ['create_draft', 'save_content', 'publish']

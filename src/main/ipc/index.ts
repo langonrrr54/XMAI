@@ -79,7 +79,7 @@ import { activateProvider, createProvider, listProviders, removeProvider, update
 import { fanqie } from '../publish/fanqie'
 import {
   FANQIE_TAG_SNAPSHOT,
-  SHORT_TAG_TOTAL,
+  TAG_GROUP_LABELS,
   TAG_LIMITS,
   normalizeTagPick,
   suggestFanqieTags,
@@ -978,9 +978,10 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
         // 所以发现没写完时不补写，只把它作为一条问题报出来
         const ending = await checkEnding(book, chapter, chapter.content)
         if (!ending.finished) issues.unshift({ type: 'logic', severity: 'high', description: `这一章没有写完：${ending.reason || '正文停在了半截'}`, evidence: '', suggestion: '接着把结尾写完。可以用「审校并修稿」，软件会照着大纲安排的结尾接着写' })
-        // 只有没审出任何问题，才打上"已审校"。审出了问题的章节保持"待审校"，
-        // 否则会出现标着已审校、问题却还留在正文里的情况。正文之后再被修改时标记自动失效
-        if (!issues.length) chapterRepo.markReviewed(chapter.id)
+        // 只有没审出任何问题，才打上"已审校"。审出了问题的章节是"待审校"：以前只是不打标记，
+        // 这一章以前被标过"已审校"时标记会一直留着，章节页就把它显示成已审校，"待审校"的数量也跟着少数
+        if (issues.length) chapterRepo.unmarkReviewed(chapter.id)
+        else chapterRepo.markReviewed(chapter.id)
         return {
           result: issues,
           message: issues.length ? `发现 ${issues.length} 个问题` : '未发现明显冲突'
@@ -1381,17 +1382,13 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
   })
   handle('pipeline:status', () => writingRunner.getStatus())
 
-  /* ---------------- 番茄阅读标签 ---------------- */
-  handle('tags:vocabulary', (bookId) => {
-    const book = bookId ? bookRepo.get(String(bookId)) : null
-    const mode: 'novel' | 'short' = book && book.workType === 'short' ? 'short' : 'novel'
-    return {
-      snapshot: FANQIE_TAG_SNAPSHOT,
-      mode,
-      groups: tagVocabulary(mode),
-      limits: mode === 'short' ? { main: 1, total: SHORT_TAG_TOTAL } : TAG_LIMITS
-    }
-  })
+  /* ---------------- 番茄内容标签 ---------------- */
+  handle('tags:vocabulary', () => ({
+    snapshot: FANQIE_TAG_SNAPSHOT,
+    groups: tagVocabulary(),
+    labels: TAG_GROUP_LABELS,
+    limits: TAG_LIMITS
+  }))
   handle('tags:suggest', async (bookId) => {
     const book = bookRepo.get(String(bookId))
     if (!book) throw new Error('书籍不存在')
@@ -1400,11 +1397,12 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
       async (task) => {
         taskCenter.update(task.id, { phase: 'analyze', message: '正在按番茄词表匹配…' })
         const pick = await suggestFanqieTags(book)
-        const saved = { ...pick, analyzedAt: Date.now() }
+        const saved = { ...pick, vocabulary: FANQIE_TAG_SNAPSHOT, analyzedAt: Date.now() }
         bookRepo.update(book.id, { fanqieTags: saved })
+        const count = saved.plot.length + saved.character.length + saved.emotion.length + saved.world.length
         return {
           result: { pick: saved, book: bookRepo.get(book.id) },
-          message: `已选：${saved.main || '未定'}`
+          message: count ? `已选 ${count} 个标签` : '没有找到贴切的标签'
         }
       }
     )
@@ -1412,8 +1410,7 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
   handle('tags:save', (bookId, pick) => {
     const book = bookRepo.get(String(bookId))
     if (!book) throw new Error('书籍不存在')
-    const mode: 'novel' | 'short' = book.workType === 'short' ? 'short' : 'novel'
-    const normalized = { ...normalizeTagPick(pick as never, mode), analyzedAt: Date.now() }
+    const normalized = { ...normalizeTagPick(pick as never), vocabulary: FANQIE_TAG_SNAPSHOT, analyzedAt: Date.now() }
     bookRepo.update(book.id, { fanqieTags: normalized })
     return { pick: normalized, book: bookRepo.get(book.id) }
   })
@@ -1482,14 +1479,14 @@ const SHORT_WORDS = { min: 1000, max: 30000, fallback: 5000 }
   handle('publish:applyTags', (bookId, pick) => {
     const book = bookRepo.get(String(bookId))
     if (!book) throw new Error('书籍不存在')
-    const mode: 'novel' | 'short' = book.workType === 'short' ? 'short' : 'novel'
     const source = (pick as never) || book.fanqieTags
-    const normalized = normalizeTagPick(source, mode)
-    if (!normalized.main) throw new Error('请先选择主分类（必选）')
-    const saved = { ...normalized, analyzedAt: Date.now() }
+    const normalized = normalizeTagPick(source)
+    const count = normalized.plot.length + normalized.character.length + normalized.emotion.length + normalized.world.length
+    if (!count) throw new Error('请先选择内容标签（可以点「自动选择」）')
+    const saved = { ...normalized, vocabulary: FANQIE_TAG_SNAPSHOT, analyzedAt: Date.now() }
     bookRepo.update(book.id, { fanqieTags: saved })
     return runTask(
-      { kind: 'publishTags', title: '勾选阅读标签到后台', bookId: book.id, refId: book.id },
+      { kind: 'publishTags', title: '勾选内容标签到后台', bookId: book.id, refId: book.id },
       async (task) => {
         taskCenter.update(task.id, { phase: 'open', message: '正在打开番茄后台…' })
         const r = (await fanqie.applyTags(saved)) as { ok?: boolean; missing?: string[] }

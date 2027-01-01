@@ -29,8 +29,41 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
   /** 「跳到第几章」输入框里的内容 */
   const [jumpTo, setJumpTo] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
-  /** 章节多到需要翻很久时，才显示"跳到第几章」 */
-  const needsJump = chapters.length > 200
+  /** 章节多到需要翻很久时，才显示"跳到第几章"」 */
+  const needsJump = chapters.length > 60
+  /**
+   * 章节按组折叠：每 GROUP_SIZE 章一组，默认只展开最新的一组。
+   * 实测用户写到 400 章时，全部列出来要翻很久才找到某一章
+   */
+  const GROUP_SIZE = 20
+  /** 展开的组（按起始章号记）；null 表示还没初始化 */
+  const [openGroups, setOpenGroups] = useState<Set<number> | null>(null)
+  /** 只看待审校的章节 */
+  const [onlyReview, setOnlyReview] = useState(false)
+  /** 按标题搜索 */
+  const [search, setSearch] = useState('')
+
+  const groupStart = (chapterNo: number): number => Math.floor((chapterNo - 1) / GROUP_SIZE) * GROUP_SIZE + 1
+  const needsFolding = chapters.length > GROUP_SIZE * 2
+  const latestStart = chapters.length ? groupStart(chapters[chapters.length - 1].chapterNo) : 0
+  // 第一次渲染时展开最新的一组；之后新写出的章节落到新的一组时，跟着展开
+  const expanded = useMemo(() => {
+    if (openGroups) return openGroups
+    return new Set<number>([latestStart])
+  }, [openGroups, latestStart])
+  useEffect(() => {
+    if (openGroups && !openGroups.has(latestStart) && chapters.some((c) => groupStart(c.chapterNo) === latestStart)) {
+      // 新的一组里有了章节：自动展开它，旧的组保持用户原来的选择
+      setOpenGroups(new Set<number>([...openGroups, latestStart]))
+    }
+  }, [latestStart])
+
+  /** 把某一组展开（跳转、筛选时用） */
+  const revealGroup = (chapterNo: number): void => {
+    const start = groupStart(chapterNo)
+    if (expanded.has(start)) return
+    setOpenGroups(new Set<number>([...expanded, start]))
+  }
 
   /** 滚动到指定的章号，并把那一章闪一下，方便在长列表里认出来 */
   const jumpToChapter = (chapterNo: number): void => {
@@ -46,6 +79,7 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
     row.classList.add('ring-2', 'ring-accent/60')
     window.setTimeout(() => row.classList.remove('ring-2', 'ring-accent/60'), 1600)
   }
+
 
   const load = useCallback(async () => {
     const [cs, os, ns, issues] = await Promise.all([
@@ -93,6 +127,26 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
   }, [notes])
   const lastAnyNo = chapters.length ? chapters[chapters.length - 1].chapterNo : 0
   const pending = useMemo(() => outlines.filter((o) => o.seq > lastAnyNo).sort((a, b) => a.seq - b.seq), [outlines, lastAnyNo])
+  // 按章号从小到大排好，再按组切分
+  const sorted = useMemo(() => [...chapters].sort((a, b) => a.chapterNo - b.chapterNo), [chapters])
+  const keyword = search.trim()
+  const matches = (c: Chapter): boolean => {
+    if (onlyReview && !((c.status !== 'planned' && c.wordCount > 0 && !(c.reviewDoneAt || 0)) || openCountByChapter.has(c.chapterNo))) return false
+    if (keyword && !`${c.chapterNo} ${c.title}`.includes(keyword)) return false
+    return true
+  }
+  const groups = useMemo(() => {
+    const map = new Map<number, Chapter[]>()
+    for (const c of sorted) {
+      const start = groupStart(c.chapterNo)
+      const list = map.get(start) || []
+      list.push(c)
+      map.set(start, list)
+    }
+    return [...map.entries()].sort((a, b) => a[0] - b[0])
+  }, [sorted])
+  // 搜索或筛选时，所有组都展开，免得命中的一章藏在收起的组里
+  const filtering = onlyReview || keyword.length > 0
 
   const genOutlines = async (): Promise<void> => {
     setBusy('outline')
@@ -324,12 +378,14 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
     )
   }
 
-  // 有正文但还没审成功过的章节（审校失败，或正文改过之后还没重审）
-  const needsReview = chapters.filter((c) => c.status !== 'planned' && c.wordCount > 0 && !(c.reviewDoneAt || 0)).length
+  // 待审校的章节：有正文、但没有"已审校"的标记，或者还有没解决的问题（两种都算，数字才和每一行的显示一致）
+  const needsReview = chapters.filter(
+    (c) => c.status !== 'planned' && c.wordCount > 0 && (!(c.reviewDoneAt || 0) || openCountByChapter.has(c.chapterNo))
+  ).length
 
   return (
     <div className="mx-auto max-w-[1100px] px-6 py-5">
-      <div className="glass mb-4 flex items-center gap-2 px-4 py-2.5">
+      <div className="glass mb-4 flex flex-wrap items-center gap-2 px-4 py-2.5">
         <div className="text-[12px] text-fg/35">
           共 {chapters.length} 章 · 待写细纲 {pending.length} 章
           {needsReview > 0 && <span className="text-warn"> · 待审校 {needsReview} 章</span>}
@@ -347,9 +403,35 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
             onKeyDown={(e) => {
               if (e.key !== 'Enter') return
               const no = Number(jumpTo)
-              if (no > 0) jumpToChapter(no)
+              if (no > 0) {
+                // 那一章可能在收起的一组里：先展开，再滚动过去
+                if (needsFolding && !filtering) {
+                  revealGroup(no)
+                  window.setTimeout(() => jumpToChapter(no), 50)
+                } else {
+                  jumpToChapter(no)
+                }
+              }
             }}
           />
+        )}
+        {/* 搜索和"只看待审校"不管有多少章都显示：哪怕只有二十来章，想找"还需要审校的那几章"时也用得上 */}
+        <input
+          className="input !w-36 !py-1 text-[12px]"
+          value={search}
+          placeholder="搜标题或章号"
+          aria-label="搜标题或章号"
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        {needsReview > 0 && (
+          <button
+            className={`btn-sm ${onlyReview ? 'btn-primary' : 'btn-ghost'}`}
+            aria-pressed={onlyReview}
+            title="只列出还需要审校的章节"
+            onClick={() => setOnlyReview((v) => !v)}
+          >
+            <ShieldCheck size={13} /> 只看待审校
+          </button>
         )}
         {needsReview > 0 && (
           <button
@@ -393,97 +475,132 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
           />
         </div>
       ) : (
-        <div ref={listRef} className="space-y-1.5">
-          {chapters.map((c) => (
-            <div
-              key={c.id}
-              role="button"
-              tabIndex={0}
-              data-chapter-no={c.chapterNo}
-              className="glass group flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition hover:border-accent/25 hover:bg-panel/90"
-              onClick={() => void openReader(c.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault()
-                  void openReader(c.id)
-                }
-              }}
-            >
-              {/* 章号一格要放得下"第 10000 章"，并且不换行：宽度不够时四位数章号会被挤成两行 */}
-              <div className="w-[5.5em] shrink-0 whitespace-nowrap font-serif-cn text-[13px] text-fg/35">第 {c.chapterNo} 章</div>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[13.5px] text-fg/85">{c.title}</div>
-                <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-fg/25">
-                  <StatusDot status={c.status} />
-                  {/* 开头只标出需要留意的章节（待写、中断的草稿、已发布）；
-                      "已生成 / 已定稿"不再单独显示，审校状态在后面只显示一次，避免出现"已定稿 · 待审校" */}
-                  {(c.status === 'planned' || c.status === 'published') && (
-                    <>
-                      <span className={c.status === 'published' ? 'text-info' : ''}>
-                        {c.status === 'planned' ? (c.wordCount > 0 ? '中断草稿' : '待写') : '已发布'}
-                      </span>
-                      <span>·</span>
-                    </>
-                  )}
-                  <span>{c.wordCount} 字</span>
-                  <span>·</span>
-                  <span>{fmtTime(c.updatedAt)}</span>
-                  {c.summary && (
-                    <>
-                      <span>·</span>
-                      <span className="text-ok">已入记忆库</span>
-                    </>
-                  )}
-                  {c.status !== 'planned' && c.wordCount > 0 && (
-                    <>
-                      <span>·</span>
-                      {/* 还有没解决的问题时不说"已审校"，否则会和"N 个问题未解决"互相矛盾 */}
-                      {(c.reviewDoneAt || 0) > 0 && !openCountByChapter.has(c.chapterNo) ? (
-                        <span className="text-ok">已审校</span>
-                      ) : (
-                        <span className="text-warn">待审校</span>
-                      )}
-                    </>
-                  )}
-                  {openCountByChapter.has(c.chapterNo) ? (
-                    <>
-                      <span>·</span>
-                      <span className="text-warn">{openCountByChapter.get(c.chapterNo)} 个问题未解决</span>
-                    </>
-                  ) : noteByChapter.has(c.chapterNo) ? (
-                    <>
-                      <span>·</span>
-                      <span className="text-fg/45" title={noteByChapter.get(c.chapterNo)!.content}>
-                        有审校记录
-                      </span>
-                    </>
-                  ) : null}
-                  {(c.deaiDoneAt || 0) > 0 && (
-                    <>
-                      <span>·</span>
-                      <span className="text-info">已去AI味</span>
-                    </>
-                  )}
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <span className="flex items-center gap-1 text-[11px] text-fg/25 transition group-hover:text-accent/80">
-                  <BookOpen size={13} /> 阅读
-                </span>
-                <button
-                  className="btn-ghost btn-sm"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    navigate('editor', { bookId: book.id, chapterId: c.id })
-                  }}
-                >
-                  <PenLine size={12} /> 修改
-                </button>
-              </div>
-            </div>
-          ))}
+        <div ref={listRef} className="space-y-2">
+          {/* 章节多时按组折叠：默认只展开最新的一组，点组头展开或收起。搜索、筛选时全部展开 */}
+          {groups.map(([start, list]) => {
+            const shown = list.filter(matches)
+            if (!shown.length) return null
+            const end = start + GROUP_SIZE - 1
+            const isOpen = !needsFolding || filtering || expanded.has(start)
+            const needReview = list.filter((c) => c.status !== 'planned' && c.wordCount > 0 && (!(c.reviewDoneAt || 0) || openCountByChapter.has(c.chapterNo))).length
+            const toggleGroup = (): void => {
+              const next = new Set(expanded)
+              if (next.has(start)) next.delete(start)
+              else next.add(start)
+              setOpenGroups(next)
+            }
+            return (
+              <div key={start} className="space-y-1.5">
+                {needsFolding && (
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-2 rounded-xl border border-line/8 bg-panel/60 px-4 py-2 text-left transition hover:bg-panel/90"
+                    aria-expanded={isOpen}
+                    onClick={toggleGroup}
+                  >
+                    <span className="text-[12px] text-accent/90">{isOpen ? '收起' : '展开'}</span>
+                    <span className="text-[12px] text-fg/45">第 {start}～{end} 章</span>
+                    <span className="text-[11px] text-fg/30">已写 {list.length} 章</span>
+                    {needReview > 0 && <span className="text-[11px] text-warn">待审校 {needReview} 章</span>}
+                    <span className="text-[11px] text-fg/30">{list[0].title}{list.length > 1 ? ' ～ ' + list[list.length - 1].title : ''}</span>
+                  </button>
+                )}
+                {isOpen &&
+                  shown.map((c) => (
+                                <div
+                                  key={c.id}
+                                  role="button"
+                                  tabIndex={0}
+                                  data-chapter-no={c.chapterNo}
+                                  className="glass group flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition hover:border-accent/25 hover:bg-panel/90"
+                                  onClick={() => void openReader(c.id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault()
+                                      void openReader(c.id)
+                                    }
+                                  }}
+                                >
+                                  {/* 章号一格要放得下"第 10000 章"，并且不换行：宽度不够时四位数章号会被挤成两行 */}
+                                  <div className="w-[5.5em] shrink-0 whitespace-nowrap font-serif-cn text-[13px] text-fg/35">第 {c.chapterNo} 章</div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[13.5px] text-fg/85">{c.title}</div>
+                                    <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-fg/25">
+                                      <StatusDot status={c.status} />
+                                      {/* 开头只标出需要留意的章节（待写、中断的草稿、已发布）；
+                                          "已生成 / 已定稿"不再单独显示，审校状态在后面只显示一次，避免出现"已定稿 · 待审校" */}
+                                      {(c.status === 'planned' || c.status === 'published') && (
+                                        <>
+                                          <span className={c.status === 'published' ? 'text-info' : ''}>
+                                            {c.status === 'planned' ? (c.wordCount > 0 ? '中断草稿' : '待写') : '已发布'}
+                                          </span>
+                                          <span>·</span>
+                                        </>
+                                      )}
+                                      <span>{c.wordCount} 字</span>
+                                      <span>·</span>
+                                      <span>{fmtTime(c.updatedAt)}</span>
+                                      {c.summary && (
+                                        <>
+                                          <span>·</span>
+                                          <span className="text-ok">已入记忆库</span>
+                                        </>
+                                      )}
+                                      {c.status !== 'planned' && c.wordCount > 0 && (
+                                        <>
+                                          <span>·</span>
+                                          {/* 还有没解决的问题时不说"已审校"，否则会和"N 个问题未解决"互相矛盾 */}
+                                          {(c.reviewDoneAt || 0) > 0 && !openCountByChapter.has(c.chapterNo) ? (
+                                            <span className="text-ok">已审校</span>
+                                          ) : (
+                                            <span className="text-warn">待审校</span>
+                                          )}
+                                        </>
+                                      )}
+                                      {openCountByChapter.has(c.chapterNo) ? (
+                                        <>
+                                          <span>·</span>
+                                          <span className="text-warn">{openCountByChapter.get(c.chapterNo)} 个问题未解决</span>
+                                        </>
+                                      ) : noteByChapter.has(c.chapterNo) ? (
+                                        <>
+                                          <span>·</span>
+                                          <span className="text-fg/45" title={noteByChapter.get(c.chapterNo)!.content}>
+                                            有审校记录
+                                          </span>
+                                        </>
+                                      ) : null}
+                                      {(c.deaiDoneAt || 0) > 0 && (
+                                        <>
+                                          <span>·</span>
+                                          <span className="text-info">已去AI味</span>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <span className="flex items-center gap-1 text-[11px] text-fg/25 transition group-hover:text-accent/80">
+                                      <BookOpen size={13} /> 阅读
+                                    </span>
+                                    <button
+                                      className="btn-ghost btn-sm"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        navigate('editor', { bookId: book.id, chapterId: c.id })
+                                      }}
+                                    >
+                                      <PenLine size={12} /> 修改
+                                    </button>
+                                  </div>
+                                </div>
 
-          {pending.slice(0, 12).map((o) => (
+                  ))}
+              </div>
+            )
+          })}
+
+          {/* 还没写的章节也跟着搜索词走：搜某一章时，不该再把所有没写的都列出来 */}
+          {pending.filter((o) => !keyword || `${o.seq} ${o.title}`.includes(keyword)).slice(0, 12).map((o) => (
             <div
               key={o.seq}
               className="flex items-center gap-3 rounded-xl border border-dashed border-line/15 bg-panel/75 px-4 py-3 backdrop-blur-md"
@@ -498,8 +615,10 @@ export default function ChaptersTab({ book, onChanged }: { book: Book; onChanged
               </button>
             </div>
           ))}
-          {pending.length > 12 && (
-            <div className="py-2 text-center text-[11px] text-fg/25">还有 {pending.length - 12} 章细纲未展开…</div>
+          {pending.filter((o) => !keyword || `${o.seq} ${o.title}`.includes(keyword)).length > 12 && (
+            <div className="py-2 text-center text-[11px] text-fg/25">
+              还有 {pending.filter((o) => !keyword || `${o.seq} ${o.title}`.includes(keyword)).length - 12} 章细纲未展开…
+            </div>
           )}
         </div>
       )}

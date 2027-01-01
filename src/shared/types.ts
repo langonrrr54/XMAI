@@ -20,23 +20,24 @@ export type BibleKind =
   | 'timeline'   // 大事记
 
 /**
- * 番茄后台分类标签。
- * 长篇「阅读标签」：主分类 1 个，主题/角色/情节各最多 2 个。
- * 短故事「短故事分类」：主分类必选，合计最多 8 个；分组是 情节/角色/情绪/背景。
+ * 番茄后台「内容标签」。标签不分男女频，所有作品用同一套词表。
+ * 番茄页面上的规则：情节最多 4 个、人设最多 4 个、情感最多 2 个、世界观最多 1 个。
+ * 词表见 src/main/publish/tags.ts
  */
 export interface FanqieTagPick {
-  main: string
-  theme: string[]
-  character: string[]
   plot: string[]
-  /** 短故事专用：情绪 */
-  emotion?: string[]
-  /** 短故事专用：背景 */
-  background?: string[]
-  /** 词表形态，用于区分长短篇分类体系 */
-  mode?: 'novel' | 'short'
-  /** 生成时间（毫秒），用于提示词表可能过期 */
+  character: string[]
+  emotion: string[]
+  world: string[]
+  /** 词表快照日期（2027-01-01 起是内容标签），没有时表示更早保存的 */
+  vocabulary?: string
+  /** 生成时间（毫秒） */
   analyzedAt?: number
+  /** 以下是 2027-01 之前保存的旧字段（阅读标签、短故事分类），只为读出旧记录保留，不再使用 */
+  main?: string
+  theme?: string[]
+  background?: string[]
+  mode?: 'novel' | 'short'
 }
 
 export interface Book {

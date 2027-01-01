@@ -24,7 +24,7 @@ export function cnStatus(s: string): string {
     pending: '待处理',
     success: '成功',
     failed: '失败',
-    need_manual: '待人工',
+    need_manual: '等你操作',
     running: '进行中'
   }
   return m[s] || s

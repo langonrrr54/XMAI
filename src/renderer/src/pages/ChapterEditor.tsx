@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   ClipboardCopy,
+  History,
   Loader2,
   RefreshCw,
   Save,
@@ -19,6 +20,14 @@ import { useApp } from '../store/useApp'
 import { Modal, Spinner } from '../components/ui'
 import { ACTIVE_SENTENCE_CLASS, ReadAloudPanel, useReadAloud } from '../components/ReadAloud'
 import { cnStatus, fmtTime } from '../lib/format'
+
+/** 存下来的审校记录 → 审校结果清单里的一条 */
+const ISSUE_TYPES: ConsistencyIssue['type'][] = ['setting', 'timeline', 'character', 'power', 'logic', 'repetition', 'style']
+function savedIssue(i: ReviewIssue): ConsistencyIssue {
+  const severity = i.severity === 'high' || i.severity === 'low' ? i.severity : 'medium'
+  const type = ISSUE_TYPES.includes(i.type as ConsistencyIssue['type']) ? (i.type as ConsistencyIssue['type']) : 'logic'
+  return { type, severity, description: i.description, evidence: '', suggestion: '' }
+}
 
 export default function ChapterEditor(): React.ReactNode {
   const chapterId = useApp((s) => s.chapterId)
@@ -99,7 +108,15 @@ export default function ChapterEditor(): React.ReactNode {
       .then(([list, open]) => {
         if (cancelled) return
         setNotes(list.filter((n) => n.chapterNo === chapter.chapterNo))
-        setOpenIssues(open.filter((i) => i.chapterNo === chapter.chapterNo))
+        const mine = open.filter((i) => i.chapterNo === chapter.chapterNo)
+        setOpenIssues(mine)
+        // 上次审出、还没有解决的问题也放进审校结果清单。实测：用户点过审校、没有修改就返回，
+        // 再进来时清单是空的，只能重新审一遍（一章要几分钟）。清单里还是这一次审校的结果时不覆盖它
+        if (!dirtyRef.current && !busy && !runningKind) {
+          setIssues((current) => (current.length ? current : mine.map(savedIssue)))
+          // 有没解决的问题：这一章就是待审校的，不管标记怎么说
+          if (mine.length && (chapter.reviewDoneAt || 0) > 0) setChapter({ ...chapter, reviewDoneAt: 0 })
+        }
       })
       .catch(() => undefined)
     return () => {
@@ -585,6 +602,20 @@ export default function ChapterEditor(): React.ReactNode {
             )}
             {runningKind === 'review' || runningKind === 'reviewFix' ? '审校中…' : '审校'}
           </button>
+          {/* 上次审出、还没有解决的问题。点过审校、没有修改就离开，再进来时不用重新审（一章要几分钟） */}
+          {openIssues.length > 0 && (
+            <button
+              className="btn-ghost btn-sm"
+              disabled={!!busy || !!runningTask}
+              title="上一次审校发现的、还没有解决的问题"
+              onClick={() => {
+                setIssues((current) => (current.length ? current : openIssues.map(savedIssue)))
+                setShowIssues(true)
+              }}
+            >
+              <History size={13} /> 上次结果 {openIssues.length}
+            </button>
+          )}
           <button className="btn-ghost btn-sm" disabled={!!busy || !!runningTask} onClick={() => void doSummary()}>
             {runningKind === 'summary' ? <Loader2 size={13} className="animate-spin" /> : <StickyNote size={13} />}
             {runningKind === 'summary' ? '写入中…' : '写入记忆'}

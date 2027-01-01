@@ -120,8 +120,14 @@ export async function summarizeChapter(
         { role: 'user', content: P.summaryUserPrompt(chapterNo, title, content, openNames, knownNames, currentStates) }
       ], { purpose: 'summarizer', temperature: attempt === 0 ? 0.2 : 0.1, json: true })
       const data = extractJson<ChapterDigest>(res.content)
+      const summary = String(data.summary || '').trim()
+      // 模型偶尔会返回一份几乎空的摘要（实测一章 2168 字，摘要只存下一个逗号，关键事件和检索词都是空的）。
+      // 这不算成功：照样存下去，这一章在后面的写作里就"没有记忆"。当作失败，重试一次
+      if (!usefulSummary(summary, content)) {
+        throw new Error(`模型给出的摘要几乎是空的（${summary.length} 个字）`)
+      }
       return {
-        summary: data.summary || '',
+        summary,
         keyEvents: Array.isArray(data.keyEvents) ? data.keyEvents.slice(0, 10) : [],
         stateUpdates: Array.isArray(data.stateUpdates) ? data.stateUpdates : [],
         facts: Array.isArray(data.facts) ? data.facts : [],
@@ -148,6 +154,49 @@ export async function summarizeChapter(
     nextHook: '',
     searchTerms: terms
   }
+}
+
+/**
+ * 给记忆是空的章节补上记忆，返回补好的章号。
+ * 实测：批量写作时有一章的摘要只存下一个逗号（模型那一次几乎什么都没答，旧版本照样存了），
+ * 这一章在后面的写作里就等于没有记忆。软件启动时在后台补一次
+ */
+export async function fillMissingSummaries(
+  book: Book,
+  opts: { signal?: AbortSignal; isWriting?: (chapterNo: number) => boolean } = {}
+): Promise<number[]> {
+  const done: number[] = []
+  const signal = opts.signal
+  const missing = chapterRepo
+    .list(book.id, true)
+    .filter((c) => c.status !== 'planned' && String(c.content || '').trim() && !usefulSummary(c.summary, c.content))
+    .sort((a, b) => a.chapterNo - b.chapterNo)
+  for (const chapter of missing) {
+    if (signal?.aborted) break
+    // 写作中途的半截稿子不补：等这一章写完时自己会写入记忆
+    if (opts.isWriting?.(chapter.chapterNo)) continue
+    try {
+      const digest = await summarizeChapter(chapter.chapterNo, chapter.title, chapter.content, [], book.id)
+      // 生成的摘要仍然几乎是空的：不动原来存的东西，下次再试
+      if (!usefulSummary(digest.summary, chapter.content)) continue
+      await persistDigest(book, chapter.id, chapter.chapterNo, digest)
+      done.push(chapter.chapterNo)
+    } catch (err) {
+      if (signal?.aborted) break
+      console.warn(`[memory] 第 ${chapter.chapterNo} 章补写记忆没有完成`, err)
+    }
+  }
+  return done
+}
+
+/**
+ * 摘要像不像一份能用的摘要。正文有几百字时，摘要至少要有二十来个字；再短的要么是模型没答上来，
+ * 要么是只回了一个标点。太短的正文（几百字以下）不设门槛
+ */
+export function usefulSummary(summary: string, content: string): boolean {
+  const text = String(summary || '').replace(/[\s，。、；：,.;:!！?？"'“”‘’]/g, '')
+  if (!text) return false
+  return String(content || '').replace(/\s/g, '').length < 300 || text.length >= 20
 }
 
 /**
@@ -1139,7 +1188,11 @@ export async function reviewOneChapter(
     return 'reviewed'
   }
   memoryRepo.add(book.id, 'review', `${label}审校：${serious.map((i) => i.description).join('；')}`, 2)
-  if (opts.allowFix === false) return 'failed'
+  // 只复审、不修改：审出了问题，这一章仍是"待审校"（撤掉以前可能留下的"已审校"标记）
+  if (opts.allowFix === false) {
+    chapterRepo.unmarkReviewed(chapter.id)
+    return 'failed'
+  }
   // 上次改过一次还没改好的问题（unfixable）。实测：剩下的全是这类问题时还反复改，正文会越改越长、
   // 问题越改越多（一次实测改了 36 分钟，从 8 个问题变成 5 个，篇幅超了一半），所以这种情况不再反复改
   // 修过一次仍没改好的问题（unfixable），不再自动修。同一个问题这次的说法可能和上次略有不同，按"是不是同一个问题"来比
@@ -1149,6 +1202,8 @@ export async function reviewOneChapter(
   const again = !!opts.retryTried?.()
   if (serious.every(wasTried) && !again) {
     onProgress?.(`${label}有 ${serious.length} 个问题上次自动修改后仍然存在，不再反复修改`)
+    // 问题还在，这一章仍是"待审校"：撤掉以前可能留下的"已审校"标记
+    chapterRepo.unmarkReviewed(chapter.id)
     return 'failed'
   }
   onProgress?.(
@@ -1218,6 +1273,9 @@ export async function reviewOneChapter(
   } catch (err) {
     onProgress?.(`${label}自动修稿未完成：${(err as Error).message}`)
   }
+  // 问题没有改掉，这一章仍是"待审校"。以前这里不动标记：这一章以前被标过"已审校"的话，
+  // 标记会一直留着。实测第 22、23 章带着没解决的问题显示成已审校，"待审校"的数量也跟着少数
+  chapterRepo.unmarkReviewed(chapter.id)
   return 'failed'
 }
 

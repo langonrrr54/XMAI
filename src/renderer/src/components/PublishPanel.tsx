@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileCode2,
   Globe,
+  Hand,
   Loader2,
   LogIn,
   RefreshCw,
@@ -63,18 +64,12 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
   const [editing, setEditing] = useState<CapturedRequest | null>(null)
   const [editBody, setEditBody] = useState('')
   const [probe, setProbe] = useState<unknown>(null)
-  const [vocab, setVocab] = useState<{ snapshot: string; groups: Record<string, string[]>; limits: Record<string, number> } | null>(null)
-  const [tagPick, setTagPick] = useState<FanqieTagPick>({
-    main: '',
-    theme: [],
-    character: [],
-    plot: [],
-    emotion: [],
-    background: []
-  })
-  const [tagMode, setTagMode] = useState<'novel' | 'short'>(book.workType === 'short' ? 'short' : 'novel')
-  const [tagBusy, setTagBusy] = useState('')
+  const [vocab, setVocab] = useState<{ snapshot: string; groups: Record<string, string[]>; labels?: Record<string, string>; limits: Record<string, number> } | null>(null)
+  const [tagPick, setTagPick] = useState<FanqieTagPick>({ plot: [], character: [], emotion: [], world: [] })
+  const [tagBusy, setTagBusy] = useState<string>('')
   const [tagReport, setTagReport] = useState<string>('')
+  /** 标签有三百多个：输入关键字只看匹配的那几个 */
+  const [tagSearch, setTagSearch] = useState('')
 
   const refresh = useCallback(async () => {
     const [st, tpl, jb, cs] = await Promise.all([
@@ -97,23 +92,22 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
   useEffect(() => {
     void window.api.tags
       .vocabulary(book.id)
-      .then((v) => {
-        setVocab(v)
-        setTagMode(v.mode)
-      })
+      .then((v) => setVocab(v))
       .catch(() => undefined)
   }, [book.id])
 
   useEffect(() => {
-    if (book.fanqieTags) {
+    // 只认用内容标签词表保存过的选择。更早保存的是"阅读标签"（主分类、主题等），是按另一套规则选的，
+    // 其中碰巧同名的几个不一定是贴切的：不沿用，按没选过处理，让 AI 按内容标签重新选
+    if (book.fanqieTags && book.fanqieTags.vocabulary) {
       setTagPick({
-        main: book.fanqieTags.main || '',
-        theme: book.fanqieTags.theme || [],
-        character: book.fanqieTags.character || [],
         plot: book.fanqieTags.plot || [],
+        character: book.fanqieTags.character || [],
         emotion: book.fanqieTags.emotion || [],
-        background: book.fanqieTags.background || []
+        world: book.fanqieTags.world || []
       })
+    } else if (book.fanqieTags) {
+      setTagPick({ plot: [], character: [], emotion: [], world: [] })
     }
   }, [book.id, book.fanqieTags])
 
@@ -185,53 +179,30 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
     }
   }
 
-  const isShort = tagMode === 'short'
-  const tagGroups: { key: 'main' | 'theme' | 'character' | 'plot' | 'emotion' | 'background'; label: string; limit: number }[] = isShort
-    ? [
-        { key: 'main', label: '主分类', limit: 1 },
-        { key: 'plot', label: '情节', limit: 8 },
-        { key: 'character', label: '角色', limit: 8 },
-        { key: 'emotion', label: '情绪', limit: 8 },
-        { key: 'background', label: '背景', limit: 8 }
-      ]
-    : [
-        { key: 'main', label: '主分类', limit: 1 },
-        { key: 'theme', label: '主题', limit: 2 },
-        { key: 'character', label: '角色', limit: 2 },
-        { key: 'plot', label: '情节', limit: 2 }
-      ]
+  // 内容标签：情节、人设、情感、世界观，每一组有各自的上限（番茄页面上的规定）
+  type TagGroup = 'plot' | 'character' | 'emotion' | 'world'
+  const tagGroups: { key: TagGroup; label: string; limit: number }[] = [
+    { key: 'plot', label: vocab?.labels?.plot || '情节', limit: vocab?.limits?.plot || 4 },
+    { key: 'character', label: vocab?.labels?.character || '人设', limit: vocab?.limits?.character || 4 },
+    { key: 'emotion', label: vocab?.labels?.emotion || '情感', limit: vocab?.limits?.emotion || 2 },
+    { key: 'world', label: vocab?.labels?.world || '世界观', limit: vocab?.limits?.world || 1 }
+  ]
 
-  const tagTotal = (p: FanqieTagPick): number =>
-    (p.main ? 1 : 0) +
-    (p.theme || []).length +
-    (p.character || []).length +
-    (p.plot || []).length +
-    (p.emotion || []).length +
-    (p.background || []).length
+  const tagTotal = (p: FanqieTagPick): number => (p.plot || []).length + (p.character || []).length + (p.emotion || []).length + (p.world || []).length
 
-  const tagSummary = (): string => {
-    const parts: string[] = []
-    if (tagPick.main) parts.push(tagPick.main)
-    for (const g of tagGroups) {
-      if (g.key === 'main') continue
-      for (const name of tagPick[g.key] || []) parts.push(name)
-    }
-    return parts.join('、')
-  }
+  const tagSummary = (): string => tagGroups.flatMap((g) => tagPick[g.key] || []).join('、')
 
   const autoTags = async (): Promise<void> => {
     setTagBusy('suggest')
     try {
       const r = await window.api.tags.suggest(book.id)
       setTagPick({
-        main: r.pick.main,
-        theme: r.pick.theme,
-        character: r.pick.character,
-        plot: r.pick.plot,
+        plot: r.pick.plot || [],
+        character: r.pick.character || [],
         emotion: r.pick.emotion || [],
-        background: r.pick.background || []
+        world: r.pick.world || []
       })
-      toast('success', '已按番茄词表选好标签，可手动调整后保存')
+      toast('success', '已按番茄的内容标签选好，可以按需要调整后保存')
     } catch (err) {
       toast('error', `选标签失败：${(err as Error).message}`)
     } finally {
@@ -244,14 +215,12 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
     try {
       const r = await window.api.tags.save(book.id, tagPick)
       setTagPick({
-        main: r.pick.main,
-        theme: r.pick.theme,
-        character: r.pick.character,
-        plot: r.pick.plot,
+        plot: r.pick.plot || [],
+        character: r.pick.character || [],
         emotion: r.pick.emotion || [],
-        background: r.pick.background || []
+        world: r.pick.world || []
       })
-      toast('success', '标签已保存到作品')
+      toast('success', '内容标签已保存到作品')
       onChanged()
     } catch (err) {
       toast('error', `保存失败：${(err as Error).message}`)
@@ -267,9 +236,9 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
       const r = (await window.api.publish.applyTags(book.id, tagPick)) as { ok?: boolean; missing?: string[]; reason?: string; selection?: unknown }
       if (r?.ok) {
         setTagReport('已在后台勾选完成')
-        toast('success', '已在番茄后台勾选阅读标签，请确认后点「确定」')
+        toast('success', '已在番茄后台勾选内容标签，请确认后点「确认」')
       } else {
-        const miss = r?.missing?.length ? `未勾上：${r.missing.join('、')}` : r?.reason === 'dialog-not-found' ? '没找到「阅读标签」入口，请先进入作品设置页' : '部分标签未勾上'
+        const miss = r?.missing?.length ? `未勾上：${r.missing.join('、')}` : r?.reason === 'dialog-not-found' ? '没找到「内容标签」入口，请先进入作品设置页' : '部分标签未勾上'
         setTagReport(miss)
         toast('info', miss)
       }
@@ -350,29 +319,33 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
         ))}
       </div>
 
-      {/* 阅读标签 */}
+      {/* 内容标签（番茄后台的叫法；标签不分男女频，所有作品用同一套） */}
       <div className="panel p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="section-title flex items-center gap-1.5">
-            <span className="text-[13px]">🏷</span> {isShort ? '短故事分类' : '阅读标签'}
+            <span className="text-[13px]">🏷</span> 内容标签
           </div>
           <div className="text-[10.5px] text-fg/25">
-            {isShort ? '主分类必选，合计最多 8 个' : '主分类 1 个，主题/角色/情节各最多 2 个'}
+            {tagGroups.map((g) => `${g.label}最多 ${g.limit} 个`).join('，')}
           </div>
           <div className="flex-1" />
-          <button className="btn-ghost btn-sm" disabled={!!tagBusy} onClick={() => void saveTags()}>
-            保存
-          </button>
-          <button className="btn-primary btn-sm" disabled={!!tagBusy || !tagPick.main} onClick={() => void pushTags()}>
-            {tagBusy === 'apply' ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />} 勾选到后台
-          </button>
+          {tagTotal(tagPick) > 0 && (
+            <>
+              <button className="btn-ghost btn-sm" disabled={!!tagBusy} onClick={() => void saveTags()}>
+                保存
+              </button>
+              <button className="btn-primary btn-sm" disabled={!!tagBusy} onClick={() => void pushTags()}>
+                {tagBusy === 'apply' ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />} 勾选到后台
+              </button>
+            </>
+          )}
         </div>
 
-        {/* 还没选过标签：先用一个按钮让 AI 选好，不让人一上来就面对几十个标签 */}
-        {!tagPick.main && !tagBusy && (
+        {/* 还没选过标签：先用一个按钮让 AI 选好，不让人一上来就面对几百个标签 */}
+        {tagTotal(tagPick) === 0 && !tagBusy && (
           <div className="flex flex-wrap items-center gap-3 rounded-xl border border-accent/20 bg-accent/[0.05] px-4 py-3">
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] text-fg/85">这本书还没有选阅读标签</div>
+              <div className="text-[13px] text-fg/85">这本书还没有选内容标签</div>
               <p className="mt-0.5 text-[11.5px] leading-relaxed text-fg/40">
                 标签决定这本书会被推荐给哪类读者。让 AI 根据书名、简介和内容帮你选好，再按需要调整就行。
               </p>
@@ -384,67 +357,72 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
         )}
 
         {/* 已经选过：显示全部标签供调整，并保留"重新让 AI 选" */}
-        {(tagPick.main || tagBusy) && (
+        {(tagTotal(tagPick) > 0 || tagBusy) && (
           <>
             <div className="mb-2 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] text-fg/35">下面的标签可以按需要点选或取消。</span>
+              <span className="text-[11px] text-fg/35">下面的标签可以按需要点选或取消；某一组选满了再点别的，会换掉这一组最早选的那个。</span>
+              <div className="flex-1" />
+              <input
+                className="input !w-40 !py-1 text-[11.5px]"
+                value={tagSearch}
+                placeholder="搜索标签"
+                aria-label="搜索标签"
+                onChange={(e) => setTagSearch(e.target.value)}
+              />
               <button className="btn-ghost btn-sm !py-0.5 text-[11px]" disabled={!!tagBusy} onClick={() => void autoTags()}>
                 {tagBusy === 'suggest' ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} 重新让 AI 选
               </button>
             </div>
 
-        <div className="space-y-2.5">
-          {tagGroups.map(({ key, label, limit }) => {
-            const options = vocab?.groups?.[key] || []
-            const chosen: string[] = key === 'main' ? (tagPick.main ? [tagPick.main] : []) : (tagPick[key] || [])
-            return (
-              <div key={key} className="flex flex-wrap items-start gap-2">
-                <div className="w-14 shrink-0 pt-1 text-[11.5px] text-fg/45">{label}</div>
-                <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
-                  {options.map((name) => {
-                    const on = chosen.includes(name)
-                    return (
-                      <button
-                        key={name}
-                        className={`rounded-md border px-2 py-1 text-[11px] transition ${
-                          on ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line/8 bg-fg/[0.03] text-fg/55 hover:border-accent/25'
-                        }`}
-                        onClick={() => {
-                          if (key === 'main') {
-                            setTagPick({ ...tagPick, main: on ? '' : name })
-                            return
-                          }
-                          const cur = tagPick[key] || []
-                          const total = tagTotal(tagPick)
-                          let next: string[]
-                          if (on) next = cur.filter((x) => x !== name)
-                          else if (total >= 8) next = [...cur.slice(1), name]
-                          else if (cur.length >= limit) next = [...cur.slice(1), name]
-                          else next = [...cur, name]
-                          setTagPick({ ...tagPick, [key]: next })
-                        }}
-                      >
-                        {name}
-                      </button>
-                    )
-                  })}
-                  {!options.length && <span className="pt-1 text-[11px] text-fg/25">词表加载中…</span>}
-                </div>
-              </div>
-            )
-          })}
-        </div>
+            <div className="space-y-2.5">
+              {tagGroups.map(({ key, label, limit }) => {
+                const all = vocab?.groups?.[key] || []
+                // 搜索时只显示匹配的标签；已经选中的始终显示，免得选了却找不到
+                const keyword = tagSearch.trim()
+                const options = keyword ? all.filter((name) => name.includes(keyword) || (tagPick[key] || []).includes(name)) : all
+                return (
+                  <div key={key} className="flex flex-wrap items-start gap-2">
+                    <div className="w-14 shrink-0 pt-1 text-[11.5px] text-fg/45">
+                      {label}
+                      <span className="ml-1 text-[10px] text-fg/30">
+                        {(tagPick[key] || []).length}/{limit}
+                      </span>
+                    </div>
+                    <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+                      {options.map((name) => {
+                        const on = (tagPick[key] || []).includes(name)
+                        return (
+                          <button
+                            key={name}
+                            className={`rounded-md border px-2 py-1 text-[11px] transition ${
+                              on ? 'border-accent/50 bg-accent/15 text-accent' : 'border-line/8 bg-fg/[0.03] text-fg/55 hover:border-accent/25'
+                            }`}
+                            onClick={() => {
+                              const cur = tagPick[key] || []
+                              // 取消，或者在满了的时候换掉最早选的那个
+                              const next = on ? cur.filter((x) => x !== name) : cur.length >= limit ? [...cur.slice(1), name] : [...cur, name]
+                              setTagPick({ ...tagPick, [key]: next })
+                            }}
+                          >
+                            {name}
+                          </button>
+                        )
+                      })}
+                      {!options.length && <span className="pt-1 text-[11px] text-fg/25">{keyword ? '没有匹配的标签' : '词表加载中…'}</span>}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
           </>
         )}
         {tagReport && <p className="mt-2 text-[11px] text-ok">{tagReport}</p>}
         <p className="mt-2 text-[10.5px] leading-relaxed text-fg/25">
-          {isShort
-            ? '平台规则：最多可选 8 个分类，主分类必选。点「勾选到后台」会按 主分类 → 情节 → 角色 → 情绪 → 背景 逐项点选，选完请人工确认再点右上角「确认」。'
-            : '平台规则：主分类必选且只能 1 个，签约后不能修改。点「勾选到后台」会自动打开内置后台的标签弹窗逐项点选，选完请人工确认再点确定。'}
+          番茄的规则：{tagGroups.map((g) => `${g.label}最多 ${g.limit} 个`).join('，')}。点「勾选到后台」会打开内置后台的「内容标签」弹窗，按 情节 → 人设 → 情感 → 世界观 逐项点选，选完请看一眼再点「确认」。
         </p>
         {tagSummary() && (
           <p className="mt-1 text-[10.5px] leading-relaxed text-fg/40">
-            已选 {tagTotal(tagPick)}{isShort ? '/8' : ''} 个：{tagSummary()}
+            已选 {tagTotal(tagPick)} 个：{tagSummary()}
           </p>
         )}
       </div>
@@ -614,16 +592,22 @@ export default function PublishPanel({ book, onChanged }: { book: Book; onChange
         ) : (
           <div className="space-y-1">
             {jobs.slice(0, 15).map((j) => (
-              <div key={j.id} className="flex items-center gap-2 text-[11px] text-fg/45">
+              <div key={j.id} className="flex items-start gap-2 py-0.5 text-[11px] text-fg/45">
+                {/* 只有"进行中"才转圈。"等你操作"不是卡住了，是软件做完了自己的部分，剩下要你在页面上点发布 */}
                 {j.status === 'success' ? (
-                  <CheckCircle2 size={12} className="text-ok" />
+                  <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-ok" />
                 ) : j.status === 'failed' ? (
-                  <AlertTriangle size={12} className="text-danger" />
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0 text-danger" />
+                ) : j.status === 'running' || j.status === 'pending' ? (
+                  <Spinner className="mt-0.5 shrink-0 text-accent/60" />
                 ) : (
-                  <Spinner className="text-accent/60" />
+                  <Hand size={12} className="mt-0.5 shrink-0 text-warn" />
                 )}
-                <span className="w-24 shrink-0">{cnStatus(j.status)}</span>
-                <span className="min-w-0 flex-1 truncate">{String(j.payload?.title || '')} {j.error ? `· ${j.error}` : ''}</span>
+                <span className="w-16 shrink-0">{cnStatus(j.status)}</span>
+                <span className="min-w-0 flex-1 break-words">
+                  第 {String(j.payload?.chapterNo ?? '?')} 章 {String(j.payload?.title || '')}
+                  {j.error ? <span className="text-fg/35"> · {j.error}</span> : null}
+                </span>
                 <span className="shrink-0 text-fg/20">{fmtTime(j.createdAt)}</span>
               </div>
             ))}
